@@ -1,0 +1,15 @@
+# Godot 4 import cache
+.godot/
+
+# Build output (APK / EXE / PCK)
+build/
+
+# Signing secrets — never commit these
+export_presets.cfg
+*.keystore
+*.jks
+
+# OS noise
+Thumbs.db
+.DS_Store
+desktop.ini
