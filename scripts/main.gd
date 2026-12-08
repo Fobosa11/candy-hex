@@ -45,6 +45,18 @@ const BOARD_TILE := "res://assets/hex/hex_stone.png"
 const CELL_TINT := Color(0.74, 0.70, 0.92)
 const RIM_TINT := Color(0.16, 0.11, 0.28)
 
+# per-candy burst orb sprite (12-frame strip, 48x48)
+const ORB_KEYS = ["magma", "soap", "ice", "light", "sound", "fire"]
+const ORB_FRAMES := 12
+const ORB_SCALE := 1.55
+
+# big-cascade star burst (20 frames on a 5x4 grid, 192x384 each)
+const BURST_COLS := 5
+const BURST_ROWS := 4
+
+const MODE_TIMED := 0
+const MODE_ZEN := 1
+
 # ------------------------------------------------------------------ state
 var cells: Array = []                  # Array[Vector2i], all playable cells
 var columns: Array = []                # Array[Array[Vector2i]], per q, top->bottom
@@ -95,6 +107,21 @@ var idle_time := 0.0
 var press_cell = null
 var press_pos := Vector2.ZERO
 var sel_marker: Sprite2D
+var bar_bg: Panel
+var lbl_mode: Label
+var btn_menu: Button
+var hud_fx: Control
+
+var orb_frames := {}
+var burst_frames := {}
+var coin_frames: SpriteFrames
+var petal_tex: Array = []
+var leaf_tex: Array = []
+var ambient_root: Node2D
+
+var mode := 0
+var best_at_start := 0
+var best_celebrated := false
 
 # ================================================================== READY
 func _ready() -> void:
@@ -103,6 +130,7 @@ func _ready() -> void:
 	_build_audio()
 	_build_geometry()
 	_build_background()
+	_build_ambient()
 	_build_board()
 	_build_hud()
 	_build_menu()
@@ -112,6 +140,8 @@ func _ready() -> void:
 
 	if _has_cli("--shots"):
 		_shots()
+	elif _has_cli("--fxcheck"):
+		_fxcheck()
 	elif _has_cli("--selftest"):
 		_selftest()
 
@@ -129,6 +159,50 @@ func _load_assets() -> void:
 		particle_tex.append(load("res://assets/fx/particles/particleWhite_%d.png" % i))
 	for i in range(1, 9):
 		coin_tex.append(load("res://assets/fx/coins/coin_%02d.png" % i))
+
+	# per-candy burst orbs
+	for key in ORB_KEYS:
+		var p := "res://assets/fx/orbs/orb_%s.png" % key
+		if ResourceLoader.exists(p):
+			orb_frames[key] = _sheet_frames(load(p), Vector2i(ORB_FRAMES, 1), 26.0)
+
+	# big-cascade star bursts
+	for key in ["dark", "red"]:
+		var p := "res://assets/fx/burst/burst_%s.png" % key
+		if ResourceLoader.exists(p):
+			burst_frames[key] = _sheet_frames(load(p), Vector2i(BURST_COLS, BURST_ROWS), 26.0)
+
+	# spinning coin, used for the new-record celebration
+	coin_frames = SpriteFrames.new()
+	coin_frames.add_animation("spin")
+	coin_frames.set_animation_speed("spin", 20.0)
+	for t in coin_tex:
+		coin_frames.add_frame("spin", t)
+
+	for i in range(8):
+		var p := "res://assets/fx/ambient/petal_%02d.png" % i
+		if ResourceLoader.exists(p):
+			petal_tex.append(load(p))
+	for i in range(8):
+		var p := "res://assets/fx/ambient/leaf_%02d.png" % i
+		if ResourceLoader.exists(p):
+			leaf_tex.append(load(p))
+
+
+## Slice a horizontal/rectangular sheet into a one-shot SpriteFrames animation.
+func _sheet_frames(tex: Texture2D, grid: Vector2i, fps: float) -> SpriteFrames:
+	var sf := SpriteFrames.new()
+	# a fresh SpriteFrames already ships with an empty "default" animation
+	sf.set_animation_speed("default", fps)
+	sf.set_animation_loop("default", false)
+	var fw: float = float(tex.get_width()) / float(grid.x)
+	var fh: float = float(tex.get_height()) / float(grid.y)
+	for idx in range(grid.x * grid.y):
+		var at := AtlasTexture.new()
+		at.atlas = tex
+		at.region = Rect2(float(idx % grid.x) * fw, float(idx / grid.x) * fh, fw, fh)
+		sf.add_frame("default", at)
+	return sf
 
 
 # ================================================================== GEOMETRY
@@ -197,46 +271,47 @@ func _build_background() -> void:
 	bg.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	cl.add_child(bg)
 
-	var grad := Gradient.new()
-	grad.offsets = PackedFloat32Array([0.0, 0.55, 1.0])
-	grad.colors = PackedColorArray([
-		Color(0.13, 0.07, 0.24, 1.0),
-		Color(0.24, 0.13, 0.40, 1.0),
-		Color(0.08, 0.05, 0.16, 1.0),
-	])
-	var gt := GradientTexture2D.new()
-	gt.gradient = grad
-	gt.fill_from = Vector2(0.0, 0.0)
-	gt.fill_to = Vector2(0.0, 1.0)
-	gt.width = 8
-	gt.height = 256
-	var tr := TextureRect.new()
-	tr.texture = gt
-	tr.size = Vector2(720, 1280)
-	tr.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-	tr.stretch_mode = TextureRect.STRETCH_SCALE
-	tr.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	cl.add_child(tr)
+	var bg_path := "res://assets/bg/background.png"
+	if ResourceLoader.exists(bg_path):
+		var art := TextureRect.new()
+		art.texture = load(bg_path)
+		art.size = Vector2(720, 1280)
+		art.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		art.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
+		art.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		cl.add_child(art)
 
-	# soft radial glow behind the board
-	var rg := Gradient.new()
-	rg.offsets = PackedFloat32Array([0.0, 1.0])
-	rg.colors = PackedColorArray([
-		Color(0.45, 0.26, 0.75, 0.55),
-		Color(0.45, 0.26, 0.75, 0.0),
-	])
-	var rgt := GradientTexture2D.new()
-	rgt.gradient = rg
-	rgt.fill = GradientTexture2D.FILL_RADIAL
-	rgt.fill_from = Vector2(0.5, 0.5)
-	rgt.fill_to = Vector2(1.0, 0.5)
-	rgt.width = 256
-	rgt.height = 256
-	var glow := Sprite2D.new()
-	glow.texture = rgt
-	glow.position = Vector2(360, 590)
-	glow.scale = Vector2(3.2, 4.0)
-	cl.add_child(glow)
+		# calm the artwork so the board and the HUD stay readable
+		var veil := ColorRect.new()
+		veil.color = Color(0.06, 0.035, 0.12, 0.46)
+		veil.size = Vector2(720, 1280)
+		veil.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		cl.add_child(veil)
+	else:
+		var grad := Gradient.new()
+		grad.offsets = PackedFloat32Array([0.0, 0.55, 1.0])
+		grad.colors = PackedColorArray([
+			Color(0.13, 0.07, 0.24, 1.0),
+			Color(0.24, 0.13, 0.40, 1.0),
+			Color(0.08, 0.05, 0.16, 1.0),
+		])
+		var gt := GradientTexture2D.new()
+		gt.gradient = grad
+		gt.fill_from = Vector2(0.0, 0.0)
+		gt.fill_to = Vector2(0.0, 1.0)
+		gt.width = 8
+		gt.height = 256
+		var tr := TextureRect.new()
+		tr.texture = gt
+		tr.size = Vector2(720, 1280)
+		tr.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		tr.stretch_mode = TextureRect.STRETCH_SCALE
+		tr.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		cl.add_child(tr)
+
+	# top and bottom scrims keep the HUD and the buttons readable on the artwork
+	_add_scrim(cl, 0.0, 250.0, true)
+	_add_scrim(cl, 940.0, 340.0, false)
 
 	# playful floating balls as menu backdrop decoration
 	var deco := Node2D.new()
@@ -264,6 +339,68 @@ func _build_background() -> void:
 		var off := 8.0 + 5.0 * float(i % 3)
 		tw.tween_property(s, "position:y", spots[i].y - off, 1.6 + 0.3 * float(i % 4)).set_trans(Tween.TRANS_SINE)
 		tw.tween_property(s, "position:y", spots[i].y, 1.6 + 0.3 * float(i % 4)).set_trans(Tween.TRANS_SINE)
+
+
+func _add_scrim(cl: CanvasLayer, y: float, h: float, fade_down: bool) -> void:
+	var g := Gradient.new()
+	g.offsets = PackedFloat32Array([0.0, 1.0])
+	var strong := Color(0.05, 0.03, 0.10, 0.78)
+	var clear := Color(0.05, 0.03, 0.10, 0.0)
+	g.colors = PackedColorArray([strong, clear] if fade_down else [clear, strong])
+	var gt := GradientTexture2D.new()
+	gt.gradient = g
+	gt.fill_from = Vector2(0.0, 0.0)
+	gt.fill_to = Vector2(0.0, 1.0)
+	gt.width = 8
+	gt.height = 128
+	var tr := TextureRect.new()
+	tr.texture = gt
+	tr.position = Vector2(0.0, y)
+	tr.size = Vector2(720.0, h)
+	tr.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	tr.stretch_mode = TextureRect.STRETCH_SCALE
+	tr.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	cl.add_child(tr)
+
+
+# ================================================================== AMBIENT
+func _build_ambient() -> void:
+	var cl := CanvasLayer.new()
+	cl.layer = 5
+	add_child(cl)
+	ambient_root = Node2D.new()
+	cl.add_child(ambient_root)
+
+	var pool: Array = []
+	pool.append_array(petal_tex)
+	pool.append_array(leaf_tex)
+	if pool.is_empty():
+		return
+
+	for i in range(16):
+		var s := Sprite2D.new()
+		s.texture = pool[i % pool.size()]
+		var k: float = 0.09 + randf() * 0.10
+		s.scale = Vector2(k, k)
+		s.rotation = randf() * TAU
+		s.modulate = Color(1, 1, 1, 0.10 + randf() * 0.12)
+		s.position = Vector2(randf() * 760.0 - 20.0, randf() * 1340.0)
+		ambient_root.add_child(s)
+		_ambient_loop(s)
+
+
+func _ambient_loop(s: Sprite2D) -> void:
+	while is_instance_valid(s):
+		var dur: float = 10.0 + randf() * 9.0
+		var tw := create_tween()
+		tw.tween_property(s, "position:y", 1350.0, dur).set_trans(Tween.TRANS_SINE)
+		tw.parallel().tween_property(s, "rotation", s.rotation + randf_range(-4.0, 4.0), dur)
+		await tw.finished
+		if not is_instance_valid(s):
+			return
+		s.position = Vector2(randf() * 760.0 - 20.0, -70.0 - randf() * 140.0)
+		s.rotation = randf() * TAU
+		s.modulate.a = 0.10 + randf() * 0.12
 
 
 # ================================================================== BOARD
@@ -402,8 +539,8 @@ func _build_hud() -> void:
 	lbl_best.size = Vector2(720, 28)
 	root.add_child(lbl_best)
 
-	# timer bar
-	var bar_bg := Panel.new()
+	# timer bar (timed mode only)
+	bar_bg = Panel.new()
 	var sb := _style(Color(0.10, 0.07, 0.19, 0.9), 18)
 	sb.border_width_bottom = 3
 	sb.border_color = Color(0.32, 0.24, 0.52)
@@ -427,15 +564,32 @@ func _build_hud() -> void:
 	lbl_time.size = Vector2(bar_width, 30)
 	root.add_child(lbl_time)
 
+	lbl_mode = _label("БЕЗ ТАЙМЕРА   ∞", 24, Color(1.0, 0.82, 0.40))
+	lbl_mode.position = Vector2(0, 152)
+	lbl_mode.size = Vector2(720, 30)
+	lbl_mode.visible = false
+	root.add_child(lbl_mode)
+
 	lbl_hint = _label("Меняй местами соседние конфеты", 22, Color(0.70, 0.63, 0.92))
 	lbl_hint.position = Vector2(0, 1030)
 	lbl_hint.size = Vector2(720, 30)
 	lbl_hint.visible = false
 	root.add_child(lbl_hint)
 
-	btn_restart = _button("Заново", Vector2(360 - 120, 1078), Vector2(240, 74), _on_restart)
+	btn_menu = _button("Меню", Vector2(70, 1078), Vector2(200, 74), _on_menu)
+	btn_menu.add_theme_font_size_override("font_size", 26)
+	btn_menu.visible = false
+	root.add_child(btn_menu)
+
+	btn_restart = _button("Заново", Vector2(450, 1078), Vector2(200, 74), _on_restart)
+	btn_restart.add_theme_font_size_override("font_size", 26)
 	btn_restart.visible = false
 	root.add_child(btn_restart)
+
+	hud_fx = Control.new()
+	hud_fx.size = Vector2(720, 1280)
+	hud_fx.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	root.add_child(hud_fx)
 
 
 func _label(text: String, size: int, color: Color) -> Label:
@@ -518,15 +672,25 @@ func _build_menu() -> void:
 	sub.size = Vector2(720, 40)
 	root.add_child(sub)
 
-	var rules := _label("90 секунд. Собирай по 3 и больше.\nСерии из 4+ добавляют время.", 24,
+	var rules := _label("Собирай по 3 и больше в линию.\nКаскады дают множитель, серии из 4+ — время.", 22,
 		Color(0.72, 0.66, 0.90))
-	rules.position = Vector2(0, 566)
-	rules.size = Vector2(720, 80)
+	rules.position = Vector2(0, 560)
+	rules.size = Vector2(720, 84)
 	root.add_child(rules)
 
-	var play := _button("ИГРАТЬ", Vector2(360 - 150, 700), Vector2(300, 92), _on_play)
-	play.add_theme_font_size_override("font_size", 40)
+	var play := _button("90 СЕКУНД", Vector2(360 - 160, 692), Vector2(320, 88), _on_play_timed)
+	play.add_theme_font_size_override("font_size", 34)
 	root.add_child(play)
+
+	var zen := _button("БЕЗ ТАЙМЕРА", Vector2(360 - 160, 796), Vector2(320, 82), _on_play_zen)
+	zen.add_theme_font_size_override("font_size", 30)
+	zen.add_theme_color_override("font_color", Color(0.95, 0.90, 1.0))
+	zen.add_theme_color_override("font_hover_color", Color(1, 1, 1))
+	zen.add_theme_color_override("font_pressed_color", Color(0.8, 0.75, 0.9))
+	zen.add_theme_stylebox_override("normal", _btn_style(Color(0.24, 0.17, 0.40), Color(0.55, 0.42, 0.85)))
+	zen.add_theme_stylebox_override("hover", _btn_style(Color(0.31, 0.22, 0.50), Color(0.68, 0.53, 0.98)))
+	zen.add_theme_stylebox_override("pressed", _btn_style(Color(0.19, 0.13, 0.33), Color(0.45, 0.35, 0.72)))
+	root.add_child(zen)
 
 	var credit := _label("Графика: Kenney.nl (CC0)", 18, Color(0.55, 0.50, 0.72))
 	credit.position = Vector2(0, 1200)
@@ -588,26 +752,54 @@ func _build_game_over() -> void:
 	lbl_over_best.size = Vector2(580, 34)
 	root.add_child(lbl_over_best)
 
-	var again := _button("ЕЩЁ РАЗ", Vector2(70 + 290 - 160, 760), Vector2(320, 92), _on_play)
+	var again := _button("ЕЩЁ РАЗ", Vector2(70 + 290 - 160, 760), Vector2(320, 92), _on_restart)
 	again.add_theme_font_size_override("font_size", 38)
 	root.add_child(again)
 
 
 # ================================================================== GAME FLOW
-func _on_play() -> void:
+func _on_play_timed() -> void:
+	_start(MODE_TIMED)
+
+
+func _on_play_zen() -> void:
+	_start(MODE_ZEN)
+
+
+func _start(m: int) -> void:
+	mode = m
 	_play("click")
 	menu_layer.visible = false
 	over_layer.visible = false
 	lbl_hint.visible = true
+	lbl_hint.text = "Меняй местами соседние конфеты" if m == MODE_TIMED \
+		else "Без таймера — играй сколько хочешь"
 	btn_restart.visible = true
+	btn_menu.visible = true
 	_new_game()
 
 
 func _on_restart() -> void:
 	if busy:
 		return
+	_play("click")
 	over_layer.visible = false
 	_new_game()
+
+
+func _on_menu() -> void:
+	_play("click")
+	gen += 1
+	playing = false
+	busy = false
+	over_layer.visible = false
+	btn_restart.visible = false
+	btn_menu.visible = false
+	lbl_hint.visible = false
+	selected = Vector2i(-999, -999)
+	if is_instance_valid(sel_marker):
+		sel_marker.visible = false
+	menu_layer.visible = true
 
 
 func _populate_backdrop() -> void:
@@ -656,6 +848,8 @@ func _new_game() -> void:
 	combo = 0
 	matches_done = 0
 	time_left = START_TIME
+	best_at_start = best
+	best_celebrated = false
 	playing = true
 	_update_hud()
 
@@ -677,18 +871,19 @@ func _game_over() -> void:
 
 
 func _on_restart_btn() -> void:
-	_on_play()
+	_on_restart()
 
 
 # ================================================================== PROCESS
 func _process(delta: float) -> void:
 	if playing:
-		time_left -= delta
-		if time_left <= 0.0:
-			time_left = 0.0
-			_update_hud()
-			_game_over()
-			return
+		if mode == MODE_TIMED:
+			time_left -= delta
+			if time_left <= 0.0:
+				time_left = 0.0
+				_update_hud()
+				_game_over()
+				return
 		if not busy:
 			idle_time += delta
 			if idle_time > 6.5:
@@ -719,6 +914,15 @@ func _update_hud() -> void:
 		return
 	lbl_score.text = str(score)
 	lbl_best.text = "Рекорд: %d" % best
+
+	var timed: bool = mode == MODE_TIMED
+	bar_bg.visible = timed
+	bar_fill.visible = timed
+	lbl_time.visible = timed
+	lbl_mode.visible = not timed
+	if not timed:
+		return
+
 	var frac: float = clampf(time_left / START_TIME, 0.0, 1.0)
 	bar_fill.size = Vector2(maxf(2.0, bar_width * frac), 30)
 	var col := Color("#ffd166")
@@ -913,22 +1117,36 @@ func _clear_cells(m: Array, g: int) -> void:
 	matches_done += count
 	if score > best:
 		best = score
+
+	# sound rises with the cascade multiplier
+	var pitch: float = clampf(1.0 + 0.09 * float(mult - 1), 0.8, 1.9)
 	if count >= 4:
-		_play("big")
+		_play("big", clampf(pitch, 0.9, 1.7))
 	else:
-		_play("match", 1.0 + 0.07 * float(maxi(combo, 1) - 1))
+		_play("match", pitch)
+
+	# the higher the cascade, the stronger the feedback
+	if mult >= 3:
+		_haptic(25 + 10 * mini(mult, 4))
+
+	if score > best_at_start and not best_celebrated:
+		_celebrate_best(m)
 
 	if count >= 4:
 		time_left = minf(MAX_TIME, time_left + (1.0 if count < 5 else 2.0))
 
 	# clear animation, one tween for everything
+	var first_type: int = -1
 	var tw := create_tween()
 	tw.set_parallel(true)
 	for c in m:
 		var t: int = grid.get(c, -1)
 		if t == -1:
 			continue
+		if first_type == -1:
+			first_type = t
 		_boom(c, t)
+		_orb_pop(c, t)
 		var n = piece_nodes.get(c)
 		if is_instance_valid(n):
 			var node: Node2D = n
@@ -943,8 +1161,20 @@ func _clear_cells(m: Array, g: int) -> void:
 		grid[c] = -1
 
 	_popup(m, gained, mult)
+
+	var centroid := Vector2.ZERO
+	for c in m:
+		centroid += _cell_pos(c)
+	centroid /= float(maxi(m.size(), 1))
+
+	# 4+ matches get the colour-matched ring, big cascades get the star burst
+	if count >= 4:
+		_explosion(centroid, first_type, 0.72)
 	if mult >= 3:
+		_combo_burst(centroid, count, mult)
 		_shake(4.0 + 2.0 * float(mini(mult, 5)))
+	elif count >= 5:
+		_shake(3.0)
 
 	await _wait(CLEAR_TIME)
 
@@ -1087,51 +1317,188 @@ func _spawn_piece(c: Vector2i, type: int, at: Vector2) -> Sprite2D:
 
 
 # ================================================================== FX
-func _boom(c: Vector2i, type: int) -> void:
-	var colour: String = BOOM_COLORS[type]
-	var frames: Array = boom_frames[colour]
+func _haptic(ms: int) -> void:
+	if OS.has_feature("mobile"):
+		Input.vibrate_handheld(ms)
+
+
+## Per-candy burst orb: a short 12-frame animation in the candy's colour family.
+func _orb_pop(c: Vector2i, type: int) -> void:
+	if type < 0 or type >= ORB_KEYS.size():
+		return
+	var key: String = ORB_KEYS[type]
+	if not orb_frames.has(key):
+		return
 	var a := AnimatedSprite2D.new()
-	var sf := SpriteFrames.new()
-	sf.add_animation("b")
-	sf.set_animation_speed("b", 34.0)
-	sf.set_animation_loop("b", false)
-	for f in frames:
-		sf.add_frame("b", f)
-	a.sprite_frames = sf
-	a.animation = "b"
-	a.position = _cell_pos(c)
-	a.scale = Vector2(0.62, 0.62)
+	a.sprite_frames = orb_frames[key]
+	a.animation = "default"
+	a.position = _cell_pos(c) + Vector2(randf_range(-6.0, 6.0), randf_range(-6.0, 6.0))
+	a.scale = Vector2(ORB_SCALE, ORB_SCALE)
 	a.z_index = 9
 	fx_root.add_child(a)
-	a.play("b")
+	a.play("default")
 	a.animation_finished.connect(func():
 		if is_instance_valid(a):
 			a.queue_free()
 	)
 
-	# spark particles
-	for i in range(4):
+
+## Expanding star burst for big cascades.
+## The "dark" sheet is invisible on our dark board, so the red one is used and
+## recoloured per cascade depth instead.
+func _combo_burst(at: Vector2, cleared: int, mult: int) -> void:
+	if not burst_frames.has("red"):
+		return
+	var a := AnimatedSprite2D.new()
+	a.sprite_frames = burst_frames["red"]
+	a.animation = "default"
+	a.position = at
+	var k: float = clampf(0.55 + 0.08 * float(cleared), 0.55, 1.05)
+	a.scale = Vector2(k, k)
+	a.z_index = 11
+	var tint := Color(1.0, 0.85, 0.45) if mult >= 5 else Color(1.0, 1.0, 1.0)
+	a.modulate = tint
+	fx_root.add_child(a)
+	a.play("default")
+	a.animation_finished.connect(func():
+		if is_instance_valid(a):
+			a.queue_free()
+	)
+
+
+## Fireworks in the HUD when the run beats the personal record.
+func _celebrate_best(m: Array) -> void:
+	if best_celebrated:
+		return
+	best_celebrated = true
+	_play("big", 1.45)
+	_haptic(80)
+	if hud_fx == null:
+		return
+
+	# pill behind the banner so it reads over the board
+	var pill := Panel.new()
+	var psb := _style(Color(0.10, 0.06, 0.18, 0.88), 26)
+	psb.border_width_top = 3
+	psb.border_width_bottom = 3
+	psb.border_color = Color(0.95, 0.78, 0.36)
+	pill.add_theme_stylebox_override("panel", psb)
+	pill.position = Vector2(150, 566)
+	pill.size = Vector2(420, 104)
+	pill.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	pill.pivot_offset = Vector2(210, 52)
+	pill.scale = Vector2(0.5, 0.5)
+	pill.modulate.a = 0.0
+	hud_fx.add_child(pill)
+
+	var title := Label.new()
+	title.text = "НОВЫЙ РЕКОРД!"
+	title.add_theme_font_size_override("font_size", 40)
+	title.add_theme_color_override("font_color", Color("#ffd166"))
+	title.add_theme_color_override("font_outline_color", Color(0.06, 0.03, 0.12))
+	title.add_theme_constant_override("outline_size", 8)
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	title.size = Vector2(420, 104)
+	title.position = Vector2(150, 566)
+	title.pivot_offset = Vector2(210, 52)
+	title.scale = Vector2(0.5, 0.5)
+	title.modulate.a = 0.0
+	hud_fx.add_child(title)
+
+	var tw := create_tween()
+	tw.set_parallel(true)
+	tw.tween_property(title, "scale", Vector2.ONE, 0.34).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+	tw.tween_property(pill, "scale", Vector2.ONE, 0.34).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+	tw.tween_property(title, "modulate:a", 1.0, 0.20)
+	tw.tween_property(pill, "modulate:a", 1.0, 0.20)
+	tw.chain().tween_interval(1.15)
+	tw.chain().tween_property(title, "modulate:a", 0.0, 0.45)
+	tw.parallel().tween_property(pill, "modulate:a", 0.0, 0.45)
+	var title_node: Node = title
+	var pill_node: Node = pill
+	tw.chain().tween_callback(func():
+		if is_instance_valid(title_node):
+			title_node.queue_free()
+		if is_instance_valid(pill_node):
+			pill_node.queue_free()
+	)
+
+	if coin_frames == null:
+		return
+	for i in range(12):
+		var c := AnimatedSprite2D.new()
+		c.sprite_frames = coin_frames
+		c.animation = "spin"
+		c.position = Vector2(360.0 + randf_range(-130.0, 130.0), 620.0 + randf_range(-30.0, 30.0))
+		var k: float = 0.34 + randf() * 0.28
+		c.scale = Vector2(k, k)
+		c.z_index = 5
+		hud_fx.add_child(c)
+		c.play("spin")
+		var tw2 := create_tween()
+		tw2.set_parallel(true)
+		tw2.tween_property(c, "position",
+			Vector2(c.position.x + randf_range(-170.0, 170.0), c.position.y - randf_range(120.0, 260.0)),
+			1.0).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+		tw2.tween_property(c, "modulate:a", 0.0, 1.0).set_delay(0.25)
+		var coin_node: CanvasItem = c
+		tw2.tween_callback(func():
+			if is_instance_valid(coin_node):
+				coin_node.queue_free()
+		).set_delay(1.3)
+
+
+## Light sparks flying off a cleared candy (kept small so the board stays readable).
+func _boom(c: Vector2i, type: int) -> void:
+	for i in range(3):
 		var p := Sprite2D.new()
 		p.texture = particle_tex[randi() % particle_tex.size()]
 		p.position = _cell_pos(c)
-		var k: float = 0.13 + randf() * 0.09
+		var k: float = 0.11 + randf() * 0.07
 		p.scale = Vector2(k, k)
-		p.modulate = Color(1, 1, 1, 0.95)
+		p.modulate = Color(1, 1, 1, 0.9)
 		p.z_index = 10
 		fx_root.add_child(p)
 		var ang: float = randf() * TAU
-		var dist: float = 30.0 + randf() * 24.0
+		var dist: float = 26.0 + randf() * 20.0
 		var target: Vector2 = _cell_pos(c) + Vector2(cos(ang), sin(ang)) * dist
 		var tw := create_tween()
 		tw.set_parallel(true)
-		tw.tween_property(p, "position", target, 0.36).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
-		tw.tween_property(p, "modulate:a", 0.0, 0.36)
-		tw.tween_property(p, "scale", Vector2.ZERO, 0.36)
+		tw.tween_property(p, "position", target, 0.34).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+		tw.tween_property(p, "modulate:a", 0.0, 0.34)
+		tw.tween_property(p, "scale", Vector2.ZERO, 0.34)
 		var node: Node2D = p
 		tw.tween_callback(func():
 			if is_instance_valid(node):
 				node.queue_free()
-		).set_delay(0.38)
+		).set_delay(0.36)
+
+
+## Colour-matched ring burst, reserved for 4+ matches so it stays special.
+func _explosion(at: Vector2, type: int, k: float) -> void:
+	if type < 0 or type >= BOOM_COLORS.size():
+		return
+	var colour: String = BOOM_COLORS[type]
+	if not boom_frames.has(colour):
+		return
+	var a := AnimatedSprite2D.new()
+	var sf := SpriteFrames.new()
+	sf.set_animation_speed("default", 30.0)
+	sf.set_animation_loop("default", false)
+	for f in boom_frames[colour]:
+		sf.add_frame("default", f)
+	a.sprite_frames = sf
+	a.animation = "default"
+	a.position = at
+	a.scale = Vector2(k, k)
+	a.z_index = 9
+	fx_root.add_child(a)
+	a.play("default")
+	a.animation_finished.connect(func():
+		if is_instance_valid(a):
+			a.queue_free()
+	)
 
 
 func _popup(group: Array, amount: int, mult: int) -> void:
@@ -1208,6 +1575,46 @@ func _has_cli(flag: String) -> bool:
 	return OS.get_cmdline_args().has(flag) or OS.get_cmdline_user_args().has(flag)
 
 
+# ================================================================== FX CHECK
+## Dev helper: renders every effect at once so they can be eyeballed in a shot.
+func _fxcheck() -> void:
+	get_window().size = Vector2i(720, 1280)
+	await _wait(0.3)
+	_start(MODE_ZEN)
+	await _wait(1.6)
+
+	# orb pops for each candy colour, laid out across the middle rows
+	var row_cells: Array = []
+	for c in cells:
+		if c.x == 0:
+			row_cells.append(c)
+	row_cells.sort_custom(func(a, b): return a.y < b.y)
+	for i in range(mini(row_cells.size(), 6)):
+		var c: Vector2i = row_cells[i]
+		_orb_pop(c, i)
+
+	await _wait(0.18)
+	await _shot("08_fx_orbs")
+	await _wait(1.0)
+
+	# explosion for a 4+ match look and a big-cascade star burst
+	_explosion(_cell_pos(Vector2i(0, 0)), 0, 1.0)
+	_combo_burst(_cell_pos(Vector2i(1, -1)), 6, 6)
+	await _wait(0.38)
+	await _shot("09_fx_burst")
+	await _wait(1.2)
+
+	# new-record fireworks in the HUD
+	best_at_start = 0
+	best_celebrated = false
+	_celebrate_best([])
+	await _wait(0.45)
+	await _shot("10_fx_record")
+
+	print("[fxcheck] done")
+	get_tree().quit()
+
+
 # ================================================================== SELFTEST
 func _invariants_ok(step: int) -> bool:
 	var problems: Array = []
@@ -1230,7 +1637,7 @@ func _invariants_ok(step: int) -> bool:
 func _selftest() -> void:
 	Engine.time_scale = 8.0
 	print("[selftest] start")
-	_on_play()
+	_start(MODE_TIMED)
 	await _wait(0.6)
 	print("[selftest] initial cells=", cells.size(), " has_move=", _has_move())
 
@@ -1328,7 +1735,7 @@ func _shots() -> void:
 	await _wait(0.7)
 	await _shot("01_menu")
 
-	_on_play()
+	_start(MODE_TIMED)
 	await _wait(1.7)
 	await _shot("02_board")
 
@@ -1362,6 +1769,16 @@ func _shots() -> void:
 	time_left = 0.35
 	await _wait(1.2)
 	await _shot("06_gameover")
+
+	# zen mode (no timer, restart button stays)
+	_start(MODE_ZEN)
+	await _wait(1.8)
+	for i in range(4):
+		if not _do_move():
+			break
+		await _wait_idle()
+	await _wait(0.7)
+	await _shot("07_zen")
 
 	print("[shots] done")
 	get_tree().quit()
