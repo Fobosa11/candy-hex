@@ -75,6 +75,9 @@ var grid := {}                         # Vector2i -> candy type (-1 = empty)
 var piece_nodes := {}                  # Vector2i -> Sprite2D
 
 var candy_tex: Array = []
+var chapter_tex: Array = []      # per chapter: Array[Texture2D] of 6 pieces
+var piece_tex: Array = []        # the set currently on the board
+var piece_labels: Array = []     # matching human-readable names
 var boom_frames := {}                  # colour -> Array[Texture2D]
 var particle_tex: Array = []
 var coin_tex: Array = []
@@ -123,6 +126,7 @@ var hud_fx: Control
 
 var orb_frames := {}
 var burst_frames := {}
+var vfx_frames := {}
 var coin_frames: SpriteFrames
 var petal_tex: Array = []
 var leaf_tex: Array = []
@@ -150,6 +154,36 @@ var level_result := 0
 var stars_earned := 0
 var cur_bonus := "none"
 var _stone_phase := 0.0
+var bg_art: TextureRect
+var bg_veil: ColorRect
+
+const CHAPTER_BACKDROPS := [
+	"res://assets/alchemy/lab.png",
+	"res://assets/alchemy/lab_arcane.png",
+	"res://assets/alchemy/lab_cauldron.png",
+]
+const CHAPTER_VEIL := [
+	Color(0.06, 0.035, 0.12, 0.52),
+	Color(0.04, 0.07, 0.05, 0.54),
+	Color(0.09, 0.03, 0.07, 0.52),
+]
+
+
+## Campaign chapters get a matching laboratory; arcade keeps the candy nebula.
+func _apply_backdrop_for_mode() -> void:
+	if bg_art == null:
+		return
+	var path := "res://assets/bg/background.png"
+	var veil := Color(0.06, 0.035, 0.12, 0.46)
+	if mode == MODE_LEVEL:
+		var ch: int = LevelData.chapter_of(current_level)
+		if ch >= 0 and ch < CHAPTER_BACKDROPS.size():
+			path = CHAPTER_BACKDROPS[ch]
+			veil = CHAPTER_VEIL[ch]
+	if ResourceLoader.exists(path):
+		bg_art.texture = load(path)
+	if bg_veil != null:
+		bg_veil.color = veil
 var level_select_layer: CanvasLayer
 var level_result_layer: CanvasLayer
 var level_cards: Array = []
@@ -235,6 +269,25 @@ func _load_assets() -> void:
 		var p := "res://assets/alchemy/%s.png" % n
 		if ResourceLoader.exists(p):
 			alchemy[n] = load(p)
+
+	# default board set (arcade modes use candies)
+	piece_tex = candy_tex
+	piece_labels = LevelData.CANDY_LABELS
+
+	# board piece sets, one per campaign chapter
+	for ch in LevelData.CHAPTERS:
+		var set_tex: Array = []
+		for icon_name in ch.get("icons", []):
+			var p := "res://assets/pieces/%s.png" % String(icon_name)
+			if ResourceLoader.exists(p):
+				set_tex.append(load(p))
+		chapter_tex.append(set_tex)
+
+	# additive VFX strips (6 frames each, drawn on black -> perfect for ADD blend)
+	for name in ["splash", "leaves", "sparks", "confetti", "smoke", "snow", "hearts", "feathers"]:
+		var p := "res://assets/fx/vfx/vfx_%s.png" % name
+		if ResourceLoader.exists(p):
+			vfx_frames[name] = _sheet_frames(load(p), Vector2i(6, 1), 20.0)
 
 
 ## Slice a horizontal/rectangular sheet into a one-shot SpriteFrames animation.
@@ -411,6 +464,7 @@ func _break_stone(c: Vector2i) -> void:
 	_play("big", 1.2)
 	_haptic(25)
 	_orb_pop(c, 3)
+	_vfx("vfx_smoke", _cell_pos(c), 0.95)
 
 
 func _is_special(c: Vector2i) -> bool:
@@ -521,6 +575,7 @@ func _build_background() -> void:
 		art.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
 		art.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		cl.add_child(art)
+		bg_art = art
 
 		# slow "breathing" zoom, matching the reference loop's parallax
 		art.pivot_offset = Vector2(360, 640)
@@ -534,6 +589,7 @@ func _build_background() -> void:
 		veil.size = Vector2(720, 1280)
 		veil.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		cl.add_child(veil)
+		bg_veil = veil
 	else:
 		var grad := Gradient.new()
 		grad.offsets = PackedFloat32Array([0.0, 0.55, 1.0])
@@ -1104,7 +1160,7 @@ func _build_level_select() -> void:
 	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	level_select_layer.add_child(root)
 
-	var bgp := "res://assets/alchemy/lab.png"
+	var bgp := "res://assets/alchemy/lab_cauldron.png"
 	if ResourceLoader.exists(bgp):
 		var bg := TextureRect.new()
 		bg.texture = load(bgp)
@@ -1194,7 +1250,7 @@ func _make_level_card(idx: int, pos: Vector2, size: Vector2) -> Control:
 	icon.modulate = Color(1, 1, 1, 1) if not locked else Color(0.45, 0.45, 0.55)
 	card.add_child(icon)
 
-	var num := _label("УРОВЕНЬ %d" % (idx + 1), 16, Color(0.74, 0.67, 0.95))
+	var num := _label("УРОВЕНЬ %d · %s" % [idx + 1, LevelData.chapter_name(idx)], 15, Color(0.74, 0.67, 0.95))
 	num.position = Vector2(124, 10)
 	num.size = Vector2(190, 20)
 	num.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
@@ -1211,7 +1267,7 @@ func _make_level_card(idx: int, pos: Vector2, size: Vector2) -> Control:
 	var goals_arr: Array = lv.get("goals", [])
 	var gtxt := ""
 	if not goals_arr.is_empty():
-		gtxt = LevelData.goal_text(goals_arr[0] as Dictionary)
+		gtxt = LevelData.goal_text(goals_arr[0] as Dictionary, idx)
 	var gl := _label(gtxt, 14, Color(0.72, 0.86, 1.0) if not locked else Color(0.45, 0.45, 0.55))
 	gl.position = Vector2(124, 86)
 	gl.size = Vector2(190, 30)
@@ -1430,7 +1486,7 @@ func _start(m: int) -> void:
 
 func _populate_backdrop() -> void:
 	for c in cells:
-		grid[c] = randi() % CANDY_PATHS.size()
+		grid[c] = randi() % piece_tex.size()
 	_fix_initial_matches()
 	for c in cells:
 		_spawn_piece(c, grid[c], _cell_pos(c))
@@ -1440,6 +1496,7 @@ func _new_game() -> void:
 	gen += 1
 	busy = false
 	playing = false
+	_apply_backdrop_for_mode()
 
 	for c in piece_nodes.keys():
 		var n = piece_nodes[c]
@@ -1458,17 +1515,22 @@ func _new_game() -> void:
 
 	if mode == MODE_LEVEL:
 		_prepare_level_blockers(current_level)
+		var ch: int = LevelData.chapter_of(current_level)
+		piece_tex = chapter_tex[ch] if ch < chapter_tex.size() and not chapter_tex[ch].is_empty() else candy_tex
+		piece_labels = LevelData.labels_for(current_level)
 	else:
 		stones.clear()
 		ice.clear()
 		ice_total = 0
 		stones_total = 0
+		piece_tex = candy_tex
+		piece_labels = LevelData.CANDY_LABELS
 
 	for c in cells:
 		if stones.has(c):
 			grid[c] = -1
 		else:
-			grid[c] = randi() % CANDY_PATHS.size()
+			grid[c] = randi() % piece_tex.size()
 	_fix_initial_matches()
 
 	var guard := 0
@@ -1477,7 +1539,7 @@ func _new_game() -> void:
 		for c in cells:
 			if stones.has(c):
 				continue
-			grid[c] = randi() % CANDY_PATHS.size()
+			grid[c] = randi() % piece_tex.size()
 		_fix_initial_matches()
 
 	for c in cells:
@@ -1497,7 +1559,7 @@ func _new_game() -> void:
 	combo = 0
 	matches_done = 0
 	collected.clear()
-	for t in range(CANDY_PATHS.size()):
+	for t in range(piece_tex.size()):
 		collected[t] = 0
 	time_left = START_TIME
 	best_at_start = best
@@ -1534,7 +1596,8 @@ func _goal_line(goal: Dictionary) -> String:
 			return "Очки: %d / %d" % [score, target]
 		"collect":
 			var c: int = int(goal.get("candy", 0))
-			return "%s: %d / %d" % [LevelData.CANDY_LABELS[c], int(collected.get(c, 0)), target]
+			var label: String = String(piece_labels[c]) if c >= 0 and c < piece_labels.size() else "?"
+			return "%s: %d / %d" % [label, int(collected.get(c, 0)), target]
 		"ice":
 			return "Лёд: %d / %d" % [ice_total - ice.size(), ice_total]
 		"stones":
@@ -1593,6 +1656,7 @@ func _win_level() -> void:
 	_save_progress()
 	_play("big", 1.15)
 	_haptic(60)
+	_vfx("vfx_confetti", Vector2.ZERO, 1.7)
 	_show_level_result(true)
 	_update_hud()
 
@@ -1628,7 +1692,7 @@ func _start_level(idx: int) -> void:
 		level_result_layer.visible = false
 	over_layer.visible = false
 	lbl_hint.visible = true
-	lbl_hint.text = "Цель: " + LevelData.goal_text(goals[0] if not goals.is_empty() else {})
+	lbl_hint.text = "Цель: " + LevelData.goal_text(goals[0] if not goals.is_empty() else {}, current_level)
 	btn_restart.visible = true
 	btn_menu.visible = true
 	_play("click")
@@ -2033,6 +2097,7 @@ func _clear_cells(cells_in: Array, g: int, new_specials: Dictionary = {}) -> voi
 		collected[t] = int(collected.get(t, 0)) + 1
 		if ice.has(c):
 			ice.erase(c)
+			_vfx("vfx_snow", _cell_pos(c), 0.72)
 		for nb in neighbours.get(c, []):
 			if stones.has(nb):
 				to_break[nb] = true
@@ -2070,6 +2135,19 @@ func _clear_cells(cells_in: Array, g: int, new_specials: Dictionary = {}) -> voi
 	for c in m:
 		centroid += _cell_pos(c)
 	centroid /= float(maxi(m.size(), 1))
+
+	# chapter-flavoured burst: splash / leaves / sparks
+	if mode == MODE_LEVEL:
+		var vfx_name := ""
+		match LevelData.chapter_of(current_level):
+			0:
+				vfx_name = "vfx_splash"
+			1:
+				vfx_name = "vfx_leaves"
+			2:
+				vfx_name = "vfx_sparks"
+		if vfx_name != "":
+			_vfx(vfx_name, centroid, 0.85 + 0.05 * float(mini(count, 8)))
 
 	if count >= 4:
 		_explosion(centroid, first_type, 0.72)
@@ -2151,7 +2229,7 @@ func _refill(g: int) -> void:
 				idx += 1
 				continue
 			if grid.get(c, -1) == -1:
-				var t: int = randi() % CANDY_PATHS.size()
+				var t: int = randi() % piece_tex.size()
 				var start: Vector2 = _cell_pos(c) + Vector2(0.0, -ROW_STEP * 0.95)
 				var s := _spawn_piece(c, t, start)
 				var node: Node2D = s
@@ -2201,7 +2279,7 @@ func _reshuffle(g: int) -> void:
 	for c in cells:
 		var n = piece_nodes.get(c)
 		if is_instance_valid(n):
-			(n as Sprite2D).texture = candy_tex[grid[c]]
+			(n as Sprite2D).texture = piece_tex[grid[c]]
 
 	var tw2 := create_tween()
 	tw2.set_parallel(true)
@@ -2239,7 +2317,7 @@ func _has_move() -> bool:
 # ================================================================== PIECES
 func _spawn_piece(c: Vector2i, type: int, at: Vector2) -> Sprite2D:
 	var s := Sprite2D.new()
-	var tex: Texture2D = candy_tex[type]
+	var tex: Texture2D = piece_tex[type]
 	s.texture = tex
 	var m: float = maxf(float(tex.get_width()), float(tex.get_height()))
 	var k: float = CANDY_BOX / m
@@ -2272,6 +2350,27 @@ func _orb_pop(c: Vector2i, type: int) -> void:
 	a.position = _cell_pos(c) + Vector2(randf_range(-6.0, 6.0), randf_range(-6.0, 6.0))
 	a.scale = Vector2(ORB_SCALE, ORB_SCALE)
 	a.z_index = 9
+	fx_root.add_child(a)
+	a.play("default")
+	a.animation_finished.connect(func():
+		if is_instance_valid(a):
+			a.queue_free()
+	)
+
+
+## Additive sprite VFX (strips drawn on black, so BLEND_MODE_ADD blends cleanly).
+func _vfx(name: String, at: Vector2, k: float = 1.0) -> void:
+	if not vfx_frames.has(name):
+		return
+	var a := AnimatedSprite2D.new()
+	a.sprite_frames = vfx_frames[name]
+	a.animation = "default"
+	a.position = at
+	a.scale = Vector2(k, k)
+	var mat := CanvasItemMaterial.new()
+	mat.blend_mode = CanvasItemMaterial.BLEND_MODE_ADD
+	a.material = mat
+	a.z_index = 11
 	fx_root.add_child(a)
 	a.play("default")
 	a.animation_finished.connect(func():
@@ -2488,7 +2587,7 @@ func _fix_initial_matches() -> void:
 		if m.is_empty():
 			return
 		for c in m:
-			grid[c] = randi() % CANDY_PATHS.size()
+			grid[c] = randi() % piece_tex.size()
 
 
 func _wait(t: float) -> void:

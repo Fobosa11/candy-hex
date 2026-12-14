@@ -1,10 +1,13 @@
 class_name LevelData
 extends RefCounted
-## Campaign definition: 10 levels of rising difficulty.
+## Campaign definition: 10 levels grouped into element chapters.
+##
+## Each chapter swaps the board pieces for an alchemy set: water, earth, fire,
+## and water again — the alchemical cycle closes on the last level.
 ##
 ## goals   — list of objectives; a level is won when every goal is met
 ##           {"type": "score",   "target": N}
-##           {"type": "collect", "candy": 0..5, "target": N}
+##           {"type": "collect", "candy": 0..5, "target": N}   (index into the chapter set)
 ##           {"type": "ice",     "target": N}
 ##           {"type": "stones",  "target": N}
 ## moves   — move budget for the level
@@ -16,10 +19,38 @@ extends RefCounted
 
 const CANDY_LABELS := ["Бобы", "Желе", "Леденец", "Драже", "Звезда", "Спираль"]
 
+const CHAPTERS := [
+	{
+		"name": "Вода",
+		"icons": [
+			"water_0_drop", "water_1_wave", "water_2_swirl",
+			"water_3_cloud", "water_4_potion", "water_5_lotus",
+		],
+		"labels": ["Капля", "Волна", "Вихрь", "Туча", "Зелье", "Лотос"],
+	},
+	{
+		"name": "Земля",
+		"icons": [
+			"earth_0_sprout", "earth_1_tree", "earth_2_mushroom",
+			"earth_3_wheat", "earth_4_apple", "earth_5_berries",
+		],
+		"labels": ["Росток", "Дерево", "Гриб", "Колос", "Яблоко", "Ягоды"],
+	},
+	{
+		"name": "Огонь",
+		"icons": [
+			"fire_0_flame", "fire_1_volcano", "fire_2_meteor",
+			"fire_3_sun", "fire_4_dynamite", "fire_5_phoenix",
+		],
+		"labels": ["Пламя", "Вулкан", "Метеор", "Солнце", "Динамит", "Феникс"],
+	},
+]
+
 const LEVELS := [
 	{
 		"name": "Первая искра",
 		"emblem": "lv01_fire",
+		"chapter": 0,
 		"moves": 16,
 		"bonus": "none",
 		"goals": [{"type": "score", "target": 4000}],
@@ -29,6 +60,7 @@ const LEVELS := [
 	{
 		"name": "Капля силы",
 		"emblem": "lv02_water",
+		"chapter": 0,
 		"moves": 18,
 		"bonus": "none",
 		"goals": [{"type": "collect", "candy": 1, "target": 22}],
@@ -38,6 +70,7 @@ const LEVELS := [
 	{
 		"name": "Каменный порог",
 		"emblem": "lv03_earth",
+		"chapter": 0,
 		"moves": 20,
 		"bonus": "moves2",
 		"goals": [{"type": "stones", "target": 5}],
@@ -48,6 +81,7 @@ const LEVELS := [
 	{
 		"name": "Ветер перемен",
 		"emblem": "lv04_air",
+		"chapter": 1,
 		"moves": 21,
 		"bonus": "bomb",
 		"goals": [{"type": "score", "target": 4500}],
@@ -57,6 +91,7 @@ const LEVELS := [
 	{
 		"name": "Гроза",
 		"emblem": "lv05_storm",
+		"chapter": 1,
 		"moves": 22,
 		"bonus": "none",
 		"goals": [{"type": "stones", "target": 6}],
@@ -67,6 +102,7 @@ const LEVELS := [
 	{
 		"name": "Затмение",
 		"emblem": "lv06_eclipse",
+		"chapter": 1,
 		"moves": 24,
 		"bonus": "moves2",
 		"goals": [{"type": "collect", "candy": 4, "target": 28}],
@@ -76,6 +112,7 @@ const LEVELS := [
 	{
 		"name": "Солнечный синтез",
 		"emblem": "lv07_sun",
+		"chapter": 2,
 		"moves": 24,
 		"bonus": "rainbow",
 		"goals": [{"type": "score", "target": 7000}],
@@ -85,6 +122,7 @@ const LEVELS := [
 	{
 		"name": "Драконья жила",
 		"emblem": "lv08_dragon",
+		"chapter": 2,
 		"moves": 24,
 		"bonus": "moves3",
 		"goals": [{"type": "stones", "target": 7}],
@@ -95,6 +133,7 @@ const LEVELS := [
 	{
 		"name": "Сфера провидца",
 		"emblem": "lv09_orb",
+		"chapter": 2,
 		"moves": 20,
 		"bonus": "bomb",
 		"goals": [{"type": "collect", "candy": 3, "target": 18}],
@@ -104,10 +143,11 @@ const LEVELS := [
 	{
 		"name": "Философский камень",
 		"emblem": "lv10_sigil",
-		"moves": 26,
+		"chapter": 0,
+		"moves": 28,
 		"bonus": "rainbow",
-		"goals": [{"type": "score", "target": 10000}, {"type": "ice", "target": 8}],
-		"ice": 8,
+		"goals": [{"type": "score", "target": 10000}, {"type": "ice", "target": 6}],
+		"ice": 6,
 		"stones": [-4, -2, 0, 2, 4],
 		"stone_hp": 2,
 	},
@@ -124,7 +164,25 @@ static func get_level(index: int) -> Dictionary:
 	return LEVELS[index]
 
 
-static func goal_text(goal: Dictionary) -> String:
+static func chapter_of(index: int) -> int:
+	if index < 0 or index >= LEVELS.size():
+		return 0
+	return int(LEVELS[index].get("chapter", 0))
+
+
+static func chapter_name(index: int) -> String:
+	return String(CHAPTERS[chapter_of(index)].get("name", ""))
+
+
+static func labels_for(index: int) -> Array:
+	return CHAPTERS[chapter_of(index)].get("labels", CANDY_LABELS)
+
+
+static func icons_for(index: int) -> Array:
+	return CHAPTERS[chapter_of(index)].get("icons", [])
+
+
+static func goal_text(goal: Dictionary, level_index: int = -1) -> String:
 	var t: String = goal.get("type", "")
 	var target: int = int(goal.get("target", 0))
 	match t:
@@ -132,7 +190,8 @@ static func goal_text(goal: Dictionary) -> String:
 			return "Набери %d очков" % target
 		"collect":
 			var c: int = int(goal.get("candy", 0))
-			var label: String = CANDY_LABELS[c] if c >= 0 and c < CANDY_LABELS.size() else "конфеты"
+			var labels: Array = labels_for(level_index) if level_index >= 0 else CANDY_LABELS
+			var label: String = String(labels[c]) if c >= 0 and c < labels.size() else "предметы"
 			return "Собери %d × %s" % [target, label]
 		"ice":
 			return "Разбей весь лёд (%d)" % target
