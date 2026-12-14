@@ -56,6 +56,15 @@ const BURST_ROWS := 4
 
 const MODE_TIMED := 0
 const MODE_ZEN := 1
+const MODE_LEVEL := 2
+
+const ALCHEMY_NAMES := [
+	"lv01_fire", "lv02_water", "lv03_earth", "lv04_air", "lv05_storm",
+	"lv06_eclipse", "lv07_sun", "lv08_dragon", "lv09_orb", "lv10_sigil",
+	"blk_stone", "blk_ice", "blk_stone_inner", "blk_ice_inner",
+	"bonus_bomb", "bonus_rainbow", "bonus_time",
+	"icon_lock", "icon_star", "icon_cauldron",
+]
 
 # ------------------------------------------------------------------ state
 var cells: Array = []                  # Array[Vector2i], all playable cells
@@ -123,6 +132,36 @@ var mode := 0
 var best_at_start := 0
 var best_celebrated := false
 
+# --- campaign state
+var alchemy := {}
+var current_level := 0
+var moves_left := 0
+var moves_total := 0
+var goals: Array = []
+var collected := {}
+var ice := {}
+var stones := {}
+var stone_nodes := {}
+var ice_total := 0
+var stones_total := 0
+var unlocked := 1
+var level_stars := {}
+var level_result := 0
+var stars_earned := 0
+var cur_bonus := "none"
+var _stone_phase := 0.0
+var level_select_layer: CanvasLayer
+var level_result_layer: CanvasLayer
+var level_cards: Array = []
+var level_cards_root: Control
+var lbl_res_title: Label
+var lbl_res_score: Label
+var lbl_res_info: Label
+var res_stars: Array = []
+var btn_res_next: Button
+var btn_res_retry: Button
+var btn_res_menu: Button
+
 # ================================================================== READY
 func _ready() -> void:
 	randomize()
@@ -135,13 +174,17 @@ func _ready() -> void:
 	_build_hud()
 	_build_menu()
 	_build_game_over()
-	_load_best()
+	_build_level_select()
+	_build_level_result()
+	_load_progress()
 	_populate_backdrop()
 
 	if _has_cli("--shots"):
 		_shots()
 	elif _has_cli("--fxcheck"):
 		_fxcheck()
+	elif _has_cli("--leveltest"):
+		_leveltest()
 	elif _has_cli("--selftest"):
 		_selftest()
 
@@ -187,6 +230,11 @@ func _load_assets() -> void:
 		var p := "res://assets/fx/ambient/leaf_%02d.png" % i
 		if ResourceLoader.exists(p):
 			leaf_tex.append(load(p))
+
+	for n in ALCHEMY_NAMES:
+		var p := "res://assets/alchemy/%s.png" % n
+		if ResourceLoader.exists(p):
+			alchemy[n] = load(p)
 
 
 ## Slice a horizontal/rectangular sheet into a one-shot SpriteFrames animation.
@@ -259,6 +307,199 @@ func _cell_pos(c: Vector2i) -> Vector2:
 	return Vector2(COL_STEP * c.x, ROW_STEP * (c.y + 0.5 * c.x))
 
 
+## Deepest cell of a column — that is where stone blocks are anchored.
+func _bottom_cell(q: int) -> Vector2i:
+	return Vector2i(q, mini(BOARD_RADIUS, BOARD_RADIUS - q))
+
+
+# ================================================================== BLOCKERS
+func _prepare_level_blockers(idx: int) -> void:
+	stones.clear()
+	ice.clear()
+	var lv := LevelData.get_level(idx)
+	if lv.is_empty():
+		ice_total = 0
+		stones_total = 0
+		return
+
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 20261207 + idx * 7919
+
+	for q in lv.get("stones", []):
+		var c := _bottom_cell(int(q))
+		if _in_board(c):
+			stones[c] = int(lv.get("stone_hp", 1))
+
+	var want: int = int(lv.get("ice", 0))
+	var pool: Array = []
+	for c in cells:
+		if stones.has(c):
+			continue
+		if c.y >= 0:
+			pool.append(c)
+	for i in range(mini(want, pool.size())):
+		var k := rng.randi_range(0, pool.size() - 1)
+		ice[pool[k]] = true
+		pool.remove_at(k)
+
+	ice_total = ice.size()
+	stones_total = stones.size()
+
+
+func _spawn_stone(c: Vector2i) -> void:
+	var s := Sprite2D.new()
+	var tex: Texture2D = alchemy.get("blk_stone_inner")
+	s.texture = tex
+	if tex != null:
+		var k: float = 86.0 / maxf(float(tex.get_width()), float(tex.get_height()))
+		s.scale = Vector2(k, k)
+	s.position = _cell_pos(c)
+	s.z_index = 2
+	s.modulate = Color(1.0, 0.97, 0.92)
+	piece_root.add_child(s)
+	stone_nodes[c] = s
+
+
+func _apply_ice_visual(c: Vector2i) -> void:
+	var n = piece_nodes.get(c)
+	if not is_instance_valid(n):
+		return
+	var tex: Texture2D = alchemy.get("blk_ice_inner")
+	if tex == null:
+		return
+	var ov := Sprite2D.new()
+	ov.texture = tex
+	var k: float = 74.0 / maxf(float(tex.get_width()), float(tex.get_height()))
+	var psc: float = maxf(0.001, (n as Sprite2D).scale.x)
+	ov.scale = Vector2(k / psc, k / psc)
+	ov.modulate = Color(0.72, 0.92, 1.0, 0.90)
+	ov.z_index = 3
+	ov.set_meta("is_ice", true)
+	n.add_child(ov)
+
+
+func _break_stone(c: Vector2i) -> void:
+	if not stones.has(c):
+		return
+	var hp: int = int(stones.get(c, 1)) - 1
+	if hp > 0:
+		stones[c] = hp
+		var node = stone_nodes.get(c)
+		if is_instance_valid(node):
+			var n: Node2D = node
+			var tw := create_tween()
+			tw.set_parallel(true)
+			tw.tween_property(n, "modulate", Color(0.72, 0.68, 0.80), 0.18)
+			tw.tween_property(n, "scale", n.scale * 0.86, 0.18) \
+				.set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+		_play("fail", 1.45)
+		_haptic(15)
+		return
+
+	stones.erase(c)
+	var node2 = stone_nodes.get(c)
+	stone_nodes.erase(c)
+	if is_instance_valid(node2):
+		var n2: Node2D = node2
+		var tw2 := create_tween()
+		tw2.set_parallel(true)
+		tw2.tween_property(n2, "scale", Vector2.ZERO, 0.22).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_IN)
+		tw2.tween_property(n2, "modulate:a", 0.0, 0.22)
+		tw2.tween_callback(func():
+			if is_instance_valid(n2):
+				n2.queue_free())
+	_play("big", 1.2)
+	_haptic(25)
+	_orb_pop(c, 3)
+
+
+func _is_special(c: Vector2i) -> bool:
+	var n = piece_nodes.get(c)
+	if not is_instance_valid(n):
+		return false
+	return String(n.get_meta("special", "")) != ""
+
+
+func _make_special(c: Vector2i, kind: String) -> void:
+	var n = piece_nodes.get(c)
+	if not is_instance_valid(n):
+		return
+	if String(n.get_meta("special", "")) != "":
+		return
+	n.set_meta("special", kind)
+	var tex: Texture2D = alchemy.get("bonus_bomb" if kind == "bomb" else "bonus_rainbow")
+	if tex == null:
+		return
+	var psc: float = maxf(0.001, (n as Sprite2D).scale.x)
+	var badge := Sprite2D.new()
+	badge.texture = tex
+	var target: float = 40.0 / maxf(float(tex.get_width()), float(tex.get_height()))
+	badge.scale = Vector2(target / psc * 0.2, target / psc * 0.2)
+	badge.position = Vector2(16.0 / psc, -16.0 / psc)
+	badge.z_index = 4
+	badge.set_meta("is_badge", true)
+	n.add_child(badge)
+	var tw := create_tween()
+	tw.tween_property(badge, "scale", Vector2(target / psc, target / psc), 0.30) \
+		.set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+
+
+## Turns a cleared set into the real one, chaining bomb / rainbow specials.
+func _expand_specials(cells_in: Array) -> Array:
+	var work: Array = cells_in.duplicate()
+	var seen := {}
+	for c in work:
+		seen[c] = true
+	var out: Array = []
+	var i := 0
+	while i < work.size():
+		var c: Vector2i = work[i]
+		i += 1
+		out.append(c)
+		if not _is_special(c):
+			continue
+		var n = piece_nodes.get(c)
+		var kind := String(n.get_meta("special", ""))
+		var extra: Array = []
+		if kind == "bomb":
+			extra.append(c)
+			for nb in neighbours.get(c, []):
+				extra.append(nb)
+				for nb2 in neighbours.get(nb, []):
+					extra.append(nb2)
+		elif kind == "rainbow":
+			var t: int = grid.get(c, -1)
+			for cc in cells:
+				if grid.get(cc, -1) == t:
+					extra.append(cc)
+		for e in extra:
+			if not seen.has(e) and not stones.has(e):
+				seen[e] = true
+				work.append(e)
+	return out
+
+
+func _apply_level_start_bonus() -> void:
+	var lv := LevelData.get_level(current_level)
+	cur_bonus = String(lv.get("bonus", "none"))
+	match cur_bonus:
+		"moves2":
+			moves_left += 2
+		"moves3":
+			moves_left += 3
+		"bomb", "rainbow":
+			# mark one random piece as a special
+			var pool: Array = []
+			for c in cells:
+				if stones.has(c) or ice.has(c):
+					continue
+				if grid.get(c, -1) != -1:
+					pool.append(c)
+			if not pool.is_empty():
+				var pick: Vector2i = pool[randi() % pool.size()]
+				_make_special(pick, cur_bonus)
+
+
 # ================================================================== BACKGROUND
 func _build_background() -> void:
 	var cl := CanvasLayer.new()
@@ -280,6 +521,12 @@ func _build_background() -> void:
 		art.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
 		art.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		cl.add_child(art)
+
+		# slow "breathing" zoom, matching the reference loop's parallax
+		art.pivot_offset = Vector2(360, 640)
+		var breathe := create_tween().set_loops()
+		breathe.tween_property(art, "scale", Vector2(1.035, 1.035), 5.0).set_trans(Tween.TRANS_SINE)
+		breathe.tween_property(art, "scale", Vector2.ONE, 5.0).set_trans(Tween.TRANS_SINE)
 
 		# calm the artwork so the board and the HUD stay readable
 		var veil := ColorRect.new()
@@ -308,6 +555,9 @@ func _build_background() -> void:
 		tr.stretch_mode = TextureRect.STRETCH_SCALE
 		tr.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		cl.add_child(tr)
+
+	# animated star field, pulsing glow and drifting bokeh on top of the artwork
+	_build_animated_bg(cl)
 
 	# top and bottom scrims keep the HUD and the buttons readable on the artwork
 	_add_scrim(cl, 0.0, 250.0, true)
@@ -339,6 +589,83 @@ func _build_background() -> void:
 		var off := 8.0 + 5.0 * float(i % 3)
 		tw.tween_property(s, "position:y", spots[i].y - off, 1.6 + 0.3 * float(i % 4)).set_trans(Tween.TRANS_SINE)
 		tw.tween_property(s, "position:y", spots[i].y, 1.6 + 0.3 * float(i % 4)).set_trans(Tween.TRANS_SINE)
+
+
+func _build_animated_bg(cl: CanvasLayer) -> void:
+	var add_mat := CanvasItemMaterial.new()
+	add_mat.blend_mode = CanvasItemMaterial.BLEND_MODE_ADD
+
+	# pulsing central glow
+	var rg := Gradient.new()
+	rg.offsets = PackedFloat32Array([0.0, 1.0])
+	rg.colors = PackedColorArray([
+		Color(0.55, 0.32, 0.85, 0.30),
+		Color(0.55, 0.32, 0.85, 0.0),
+	])
+	var rgt := GradientTexture2D.new()
+	rgt.gradient = rg
+	rgt.fill = GradientTexture2D.FILL_RADIAL
+	rgt.fill_from = Vector2(0.5, 0.5)
+	rgt.fill_to = Vector2(1.0, 0.5)
+	rgt.width = 256
+	rgt.height = 256
+	var glow := Sprite2D.new()
+	glow.texture = rgt
+	glow.material = add_mat
+	glow.position = Vector2(360, 590)
+	glow.scale = Vector2(3.0, 3.8)
+	glow.modulate = Color(1, 1, 1, 0.55)
+	cl.add_child(glow)
+	var gtw := create_tween().set_loops()
+	gtw.tween_property(glow, "modulate:a", 0.9, 4.2).set_trans(Tween.TRANS_SINE)
+	gtw.tween_property(glow, "modulate:a", 0.45, 4.2).set_trans(Tween.TRANS_SINE)
+
+	# twinkling stars
+	var star_warm: Texture2D = load("res://assets/alchemy/star4.png")
+	var star_cool: Texture2D = load("res://assets/alchemy/star4_cool.png")
+	if star_warm != null and star_cool != null:
+		for i in range(46):
+			var s := Sprite2D.new()
+			s.texture = star_cool if i % 3 == 0 else star_warm
+			s.material = add_mat
+			s.position = Vector2(randf() * 720.0, randf() * 1280.0)
+			var k: float = 0.06 + randf() * 0.15
+			s.scale = Vector2(k, k)
+			s.rotation = randf() * TAU
+			var base_a: float = 0.22 + randf() * 0.55
+			s.modulate = Color(1, 1, 1, base_a)
+			cl.add_child(s)
+			var dur: float = 1.3 + randf() * 2.8
+			var tw := create_tween().set_loops()
+			tw.tween_property(s, "modulate:a", base_a * 0.12, dur).set_trans(Tween.TRANS_SINE)
+			tw.tween_property(s, "modulate:a", base_a, dur).set_trans(Tween.TRANS_SINE)
+
+	# drifting bokeh
+	var bokeh: Texture2D = load("res://assets/alchemy/bokeh.png")
+	if bokeh != null:
+		for i in range(13):
+			var b := Sprite2D.new()
+			b.texture = bokeh
+			b.material = add_mat
+			var kb: float = 0.45 + randf() * 1.3
+			b.scale = Vector2(kb, kb)
+			b.modulate = Color(1.0, 0.82, 1.0, 0.05 + randf() * 0.06)
+			b.position = Vector2(randf() * 720.0, randf() * 1280.0)
+			cl.add_child(b)
+			_bokeh_loop(b)
+
+
+func _bokeh_loop(b: Sprite2D) -> void:
+	while is_instance_valid(b):
+		var dur: float = 9.0 + randf() * 10.0
+		var tw := create_tween()
+		tw.set_parallel(true)
+		tw.tween_property(b, "position:y", -120.0, dur)
+		tw.tween_property(b, "position:x", b.position.x + randf_range(-70.0, 70.0), dur)
+		await tw.finished
+		if not is_instance_valid(b):
+			return
+		b.position = Vector2(randf() * 720.0, 1340.0)
 
 
 func _add_scrim(cl: CanvasLayer, y: float, h: float, fade_down: bool) -> void:
@@ -659,37 +986,45 @@ func _build_menu() -> void:
 	root.add_child(dim)
 
 	var t1 := _label("CANDY", 92, Color("#ffd166"))
-	t1.position = Vector2(0, 300)
+	t1.position = Vector2(0, 232)
 	t1.size = Vector2(720, 100)
 	root.add_child(t1)
 	var t2 := _label("HEX", 92, Color("#7fe3ff"))
-	t2.position = Vector2(0, 386)
+	t2.position = Vector2(0, 318)
 	t2.size = Vector2(720, 100)
 	root.add_child(t2)
 
 	var sub := _label("Гексагональная три-в-ряд", 28, Color(0.80, 0.74, 0.98))
-	sub.position = Vector2(0, 500)
+	sub.position = Vector2(0, 432)
 	sub.size = Vector2(720, 40)
 	root.add_child(sub)
 
 	var rules := _label("Собирай по 3 и больше в линию.\nКаскады дают множитель, серии из 4+ — время.", 22,
 		Color(0.72, 0.66, 0.90))
-	rules.position = Vector2(0, 560)
+	rules.position = Vector2(0, 486)
 	rules.size = Vector2(720, 84)
 	root.add_child(rules)
 
-	var play := _button("90 СЕКУНД", Vector2(360 - 160, 692), Vector2(320, 88), _on_play_timed)
-	play.add_theme_font_size_override("font_size", 34)
+	var camp := _button("КАМПАНИЯ · 10 УРОВНЕЙ", Vector2(360 - 175, 596), Vector2(350, 92), _open_level_select)
+	camp.add_theme_font_size_override("font_size", 26)
+	root.add_child(camp)
+
+	var play := _button("90 СЕКУНД", Vector2(360 - 160, 702), Vector2(320, 80), _on_play_timed)
+	play.add_theme_font_size_override("font_size", 32)
+	play.add_theme_color_override("font_color", Color(0.95, 0.90, 1.0))
+	play.add_theme_stylebox_override("normal", _btn_style(Color(0.24, 0.17, 0.40), Color(0.55, 0.42, 0.85)))
+	play.add_theme_stylebox_override("hover", _btn_style(Color(0.31, 0.22, 0.50), Color(0.68, 0.53, 0.98)))
+	play.add_theme_stylebox_override("pressed", _btn_style(Color(0.19, 0.13, 0.33), Color(0.45, 0.35, 0.72)))
 	root.add_child(play)
 
-	var zen := _button("БЕЗ ТАЙМЕРА", Vector2(360 - 160, 796), Vector2(320, 82), _on_play_zen)
-	zen.add_theme_font_size_override("font_size", 30)
+	var zen := _button("БЕЗ ТАЙМЕРА", Vector2(360 - 160, 794), Vector2(320, 74), _on_play_zen)
+	zen.add_theme_font_size_override("font_size", 26)
 	zen.add_theme_color_override("font_color", Color(0.95, 0.90, 1.0))
 	zen.add_theme_color_override("font_hover_color", Color(1, 1, 1))
 	zen.add_theme_color_override("font_pressed_color", Color(0.8, 0.75, 0.9))
-	zen.add_theme_stylebox_override("normal", _btn_style(Color(0.24, 0.17, 0.40), Color(0.55, 0.42, 0.85)))
-	zen.add_theme_stylebox_override("hover", _btn_style(Color(0.31, 0.22, 0.50), Color(0.68, 0.53, 0.98)))
-	zen.add_theme_stylebox_override("pressed", _btn_style(Color(0.19, 0.13, 0.33), Color(0.45, 0.35, 0.72)))
+	zen.add_theme_stylebox_override("normal", _btn_style(Color(0.19, 0.13, 0.32), Color(0.45, 0.35, 0.72)))
+	zen.add_theme_stylebox_override("hover", _btn_style(Color(0.26, 0.18, 0.42), Color(0.58, 0.45, 0.90)))
+	zen.add_theme_stylebox_override("pressed", _btn_style(Color(0.15, 0.10, 0.26), Color(0.38, 0.29, 0.60)))
 	root.add_child(zen)
 
 	var credit := _label("Графика: Kenney.nl (CC0)", 18, Color(0.55, 0.50, 0.72))
@@ -757,6 +1092,320 @@ func _build_game_over() -> void:
 	root.add_child(again)
 
 
+# ================================================================== LEVEL SELECT
+func _build_level_select() -> void:
+	level_select_layer = CanvasLayer.new()
+	level_select_layer.layer = 18
+	level_select_layer.visible = false
+	add_child(level_select_layer)
+
+	var root := Control.new()
+	root.size = Vector2(720, 1280)
+	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	level_select_layer.add_child(root)
+
+	var bgp := "res://assets/alchemy/lab.png"
+	if ResourceLoader.exists(bgp):
+		var bg := TextureRect.new()
+		bg.texture = load(bgp)
+		bg.size = Vector2(720, 1280)
+		bg.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		bg.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
+		bg.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		root.add_child(bg)
+
+	var veil := ColorRect.new()
+	veil.color = Color(0.05, 0.03, 0.10, 0.66)
+	veil.size = Vector2(720, 1280)
+	veil.mouse_filter = Control.MOUSE_FILTER_STOP
+	root.add_child(veil)
+
+	var title := _label("АЛХИМИЯ", 52, Color("#ffd166"))
+	title.position = Vector2(0, 26)
+	title.size = Vector2(720, 64)
+	root.add_child(title)
+
+	var sub := _label("10 уровней · усложнения и бонусы", 22, Color(0.82, 0.76, 1.0))
+	sub.position = Vector2(0, 92)
+	sub.size = Vector2(720, 30)
+	root.add_child(sub)
+
+	var cards_root := Control.new()
+	cards_root.name = "Cards"
+	cards_root.size = Vector2(720, 1000)
+	cards_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	root.add_child(cards_root)
+	level_cards_root = cards_root
+
+	var back := _button("Назад", Vector2(360 - 110, 1186), Vector2(220, 70), _on_menu)
+	back.add_theme_font_size_override("font_size", 28)
+	root.add_child(back)
+
+
+func _refresh_level_cards() -> void:
+	if level_cards_root == null:
+		return
+	for c in level_cards_root.get_children():
+		c.queue_free()
+
+	var cols := 2
+	var cw := 322.0
+	var chh := 168.0
+	var gap := 12.0
+	var x0 := (720.0 - (cols * cw + gap)) / 2.0
+	var y0 := 0.0
+	var cards_root_use := level_cards_root
+	cards_root_use.position = Vector2(0, 150)
+	for i in range(LevelData.count()):
+		var r := int(i / cols)
+		var c := i % cols
+		cards_root_use.add_child(_make_level_card(i,
+			Vector2(x0 + c * (cw + gap), y0 + r * (chh + gap)), Vector2(cw, chh)))
+
+
+func _make_level_card(idx: int, pos: Vector2, size: Vector2) -> Control:
+	var card := Control.new()
+	card.position = pos
+	card.size = size
+	card.mouse_filter = Control.MOUSE_FILTER_IGNORE
+
+	var locked: bool = idx + 1 > unlocked
+	var lv := LevelData.get_level(idx)
+
+	var pnl := Panel.new()
+	var sb := _style(Color(0.14, 0.10, 0.24, 0.94) if not locked else Color(0.09, 0.07, 0.14, 0.94), 22)
+	sb.border_width_left = 3
+	sb.border_width_right = 3
+	sb.border_width_top = 3
+	sb.border_width_bottom = 3
+	sb.border_color = Color(0.42, 0.31, 0.66) if not locked else Color(0.22, 0.18, 0.32)
+	pnl.add_theme_stylebox_override("panel", sb)
+	pnl.size = size
+	pnl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	card.add_child(pnl)
+
+	var icon := TextureRect.new()
+	icon.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	icon.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	icon.texture = alchemy.get(String(lv.get("emblem", "lv01_fire")))
+	icon.position = Vector2(12, 12)
+	icon.size = Vector2(102, 102)
+	icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	icon.modulate = Color(1, 1, 1, 1) if not locked else Color(0.45, 0.45, 0.55)
+	card.add_child(icon)
+
+	var num := _label("УРОВЕНЬ %d" % (idx + 1), 16, Color(0.74, 0.67, 0.95))
+	num.position = Vector2(124, 10)
+	num.size = Vector2(190, 20)
+	num.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	card.add_child(num)
+
+	var nm := _label(String(lv.get("name", "")), 19, Color(1, 1, 1) if not locked else Color(0.55, 0.52, 0.65))
+	nm.position = Vector2(124, 30)
+	nm.size = Vector2(190, 52)
+	nm.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	nm.vertical_alignment = VERTICAL_ALIGNMENT_TOP
+	nm.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	card.add_child(nm)
+
+	var goals_arr: Array = lv.get("goals", [])
+	var gtxt := ""
+	if not goals_arr.is_empty():
+		gtxt = LevelData.goal_text(goals_arr[0] as Dictionary)
+	var gl := _label(gtxt, 14, Color(0.72, 0.86, 1.0) if not locked else Color(0.45, 0.45, 0.55))
+	gl.position = Vector2(124, 86)
+	gl.size = Vector2(190, 30)
+	gl.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	gl.vertical_alignment = VERTICAL_ALIGNMENT_TOP
+	gl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	card.add_child(gl)
+
+	var bonus := LevelData.bonus_text(String(lv.get("bonus", "none")))
+	if bonus != "":
+		var bl := _label("＋ " + bonus, 14, Color("#ffd166") if not locked else Color(0.45, 0.45, 0.55))
+		bl.position = Vector2(124, 120)
+		bl.size = Vector2(190, 20)
+		bl.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+		card.add_child(bl)
+
+	# stars
+	var got: int = int(level_stars.get(idx, 0))
+	for s in range(3):
+		var st := TextureRect.new()
+		st.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		st.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		st.texture = alchemy.get("icon_star")
+		st.position = Vector2(14 + s * 26, 124)
+		st.size = Vector2(24, 24)
+		st.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		st.modulate = Color("#ffd166") if s < got else Color(0.30, 0.27, 0.40)
+		card.add_child(st)
+
+	var btn := Button.new()
+	btn.position = Vector2.ZERO
+	btn.size = size
+	btn.flat = true
+	btn.add_theme_stylebox_override("normal", StyleBoxEmpty.new())
+	btn.add_theme_stylebox_override("hover", StyleBoxEmpty.new())
+	btn.add_theme_stylebox_override("pressed", StyleBoxEmpty.new())
+	btn.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+	btn.pressed.connect(_on_level_click.bind(idx))
+	card.add_child(btn)
+
+	if locked:
+		var lock := TextureRect.new()
+		lock.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		lock.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		lock.texture = alchemy.get("icon_lock")
+		lock.position = Vector2(44, 34)
+		lock.size = Vector2(48, 48)
+		lock.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		lock.modulate = Color(1, 0.95, 0.85, 0.95)
+		card.add_child(lock)
+
+	return card
+
+
+func _open_level_select() -> void:
+	_play("click")
+	gen += 1
+	playing = false
+	busy = false
+	menu_layer.visible = false
+	over_layer.visible = false
+	if level_result_layer != null:
+		level_result_layer.visible = false
+	btn_restart.visible = false
+	btn_menu.visible = false
+	lbl_hint.visible = false
+	selected = Vector2i(-999, -999)
+	if is_instance_valid(sel_marker):
+		sel_marker.visible = false
+	_refresh_level_cards()
+	level_select_layer.visible = true
+
+
+func _on_level_click(idx: int) -> void:
+	if idx + 1 > unlocked:
+		_play("fail")
+		_shake(3.0)
+		return
+	_start_level(idx)
+
+
+# ================================================================== LEVEL RESULT
+func _build_level_result() -> void:
+	level_result_layer = CanvasLayer.new()
+	level_result_layer.layer = 24
+	level_result_layer.visible = false
+	add_child(level_result_layer)
+
+	var root := Control.new()
+	root.size = Vector2(720, 1280)
+	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	level_result_layer.add_child(root)
+
+	var dim := ColorRect.new()
+	dim.color = Color(0.05, 0.03, 0.10, 0.88)
+	dim.size = Vector2(720, 1280)
+	dim.mouse_filter = Control.MOUSE_FILTER_STOP
+	root.add_child(dim)
+
+	var panel := Panel.new()
+	var sb := _style(Color(0.16, 0.11, 0.28, 0.99), 34)
+	sb.border_width_left = 4
+	sb.border_width_right = 4
+	sb.border_width_top = 4
+	sb.border_width_bottom = 4
+	sb.border_color = Color(0.60, 0.45, 0.92)
+	panel.add_theme_stylebox_override("panel", sb)
+	panel.position = Vector2(60, 300)
+	panel.size = Vector2(600, 640)
+	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	root.add_child(panel)
+
+	lbl_res_title = _label("УРОВЕНЬ ПРОЙДЕН", 40, Color("#ffd166"))
+	lbl_res_title.position = Vector2(60, 330)
+	lbl_res_title.size = Vector2(600, 56)
+	root.add_child(lbl_res_title)
+
+	res_stars.clear()
+	for i in range(3):
+		var st := TextureRect.new()
+		st.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		st.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		st.texture = alchemy.get("icon_star")
+		st.position = Vector2(360 - 100 + i * 70, 396)
+		st.size = Vector2(56, 56)
+		st.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		root.add_child(st)
+		res_stars.append(st)
+
+	lbl_res_score = _label("0", 74, Color(1, 1, 1))
+	lbl_res_score.position = Vector2(60, 470)
+	lbl_res_score.size = Vector2(600, 86)
+	root.add_child(lbl_res_score)
+
+	lbl_res_info = _label("", 22, Color(0.80, 0.74, 0.98))
+	lbl_res_info.position = Vector2(60, 556)
+	lbl_res_info.size = Vector2(600, 60)
+	root.add_child(lbl_res_info)
+
+	btn_res_next = _button("ДАЛЕЕ", Vector2(60 + 300 - 150, 634), Vector2(300, 78), _on_next_level)
+	btn_res_next.add_theme_font_size_override("font_size", 32)
+	root.add_child(btn_res_next)
+
+	btn_res_retry = _button("ЗАНОВО", Vector2(60 + 40, 736), Vector2(240, 70), _on_restart)
+	btn_res_retry.add_theme_font_size_override("font_size", 26)
+	btn_res_retry.add_theme_color_override("font_color", Color(0.95, 0.90, 1.0))
+	btn_res_retry.add_theme_stylebox_override("normal", _btn_style(Color(0.24, 0.17, 0.40), Color(0.55, 0.42, 0.85)))
+	btn_res_retry.add_theme_stylebox_override("hover", _btn_style(Color(0.31, 0.22, 0.50), Color(0.68, 0.53, 0.98)))
+	btn_res_retry.add_theme_stylebox_override("pressed", _btn_style(Color(0.19, 0.13, 0.33), Color(0.45, 0.35, 0.72)))
+	root.add_child(btn_res_retry)
+
+	btn_res_menu = _button("К УРОВНЯМ", Vector2(60 + 320, 736), Vector2(240, 70), _open_level_select)
+	btn_res_menu.add_theme_font_size_override("font_size", 24)
+	btn_res_menu.add_theme_color_override("font_color", Color(0.95, 0.90, 1.0))
+	btn_res_menu.add_theme_stylebox_override("normal", _btn_style(Color(0.24, 0.17, 0.40), Color(0.55, 0.42, 0.85)))
+	btn_res_menu.add_theme_stylebox_override("hover", _btn_style(Color(0.31, 0.22, 0.50), Color(0.68, 0.53, 0.98)))
+	btn_res_menu.add_theme_stylebox_override("pressed", _btn_style(Color(0.19, 0.13, 0.33), Color(0.45, 0.35, 0.72)))
+	root.add_child(btn_res_menu)
+
+
+func _show_level_result(win: bool) -> void:
+	var lv := LevelData.get_level(current_level)
+	lbl_res_title.text = "УРОВЕНЬ ПРОЙДЕН" if win else "ХОДЫ КОНЧИЛИСЬ"
+	lbl_res_title.add_theme_color_override("font_color",
+		Color("#7dffa8") if win else Color("#ff8a8a"))
+	lbl_res_score.text = str(score)
+
+	for i in range(res_stars.size()):
+		var lit: bool = win and i < stars_earned
+		(res_stars[i] as TextureRect).modulate = Color("#ffd166") if lit else Color(0.28, 0.25, 0.38)
+
+	var info := ""
+	if win:
+		info = "%s\nОсталось ходов: %d из %d" % [String(lv.get("name", "")), moves_left, moves_total]
+	else:
+		var g := _primary_goal()
+		info = "%s\n%s" % [String(lv.get("name", "")), _goal_line(g)]
+	lbl_res_info.text = info
+
+	btn_res_next.visible = win and current_level + 1 < LevelData.count()
+	btn_res_next.position = Vector2(60 + 300 - 150, 634)
+	level_result_layer.visible = true
+
+
+func _on_next_level() -> void:
+	if level_result_layer != null:
+		level_result_layer.visible = false
+	var nxt := current_level + 1
+	if nxt >= LevelData.count():
+		_open_level_select()
+		return
+	_start_level(nxt)
+
+
 # ================================================================== GAME FLOW
 func _on_play_timed() -> void:
 	_start(MODE_TIMED)
@@ -779,29 +1428,6 @@ func _start(m: int) -> void:
 	_new_game()
 
 
-func _on_restart() -> void:
-	if busy:
-		return
-	_play("click")
-	over_layer.visible = false
-	_new_game()
-
-
-func _on_menu() -> void:
-	_play("click")
-	gen += 1
-	playing = false
-	busy = false
-	over_layer.visible = false
-	btn_restart.visible = false
-	btn_menu.visible = false
-	lbl_hint.visible = false
-	selected = Vector2i(-999, -999)
-	if is_instance_valid(sel_marker):
-		sel_marker.visible = false
-	menu_layer.visible = true
-
-
 func _populate_backdrop() -> void:
 	for c in cells:
 		grid[c] = randi() % CANDY_PATHS.size()
@@ -820,24 +1446,47 @@ func _new_game() -> void:
 		if is_instance_valid(n):
 			n.queue_free()
 	piece_nodes.clear()
+	for c in stone_nodes.keys():
+		var sn = stone_nodes[c]
+		if is_instance_valid(sn):
+			sn.queue_free()
+	stone_nodes.clear()
 	grid.clear()
 	selected = Vector2i(-999, -999)
 	if is_instance_valid(sel_marker):
 		sel_marker.visible = false
 
+	if mode == MODE_LEVEL:
+		_prepare_level_blockers(current_level)
+	else:
+		stones.clear()
+		ice.clear()
+		ice_total = 0
+		stones_total = 0
+
 	for c in cells:
-		grid[c] = randi() % CANDY_PATHS.size()
+		if stones.has(c):
+			grid[c] = -1
+		else:
+			grid[c] = randi() % CANDY_PATHS.size()
 	_fix_initial_matches()
 
 	var guard := 0
 	while not _has_move() and guard < 40:
 		guard += 1
 		for c in cells:
+			if stones.has(c):
+				continue
 			grid[c] = randi() % CANDY_PATHS.size()
 		_fix_initial_matches()
 
 	for c in cells:
+		if stones.has(c):
+			_spawn_stone(c)
+			continue
 		var s := _spawn_piece(c, grid[c], _cell_pos(c))
+		if ice.has(c):
+			_apply_ice_visual(c)
 		s.scale = Vector2.ZERO
 		var tw := create_tween()
 		tw.tween_property(s, "scale", s.get_meta("base_scale"), 0.32) \
@@ -847,11 +1496,170 @@ func _new_game() -> void:
 	score = 0
 	combo = 0
 	matches_done = 0
+	collected.clear()
+	for t in range(CANDY_PATHS.size()):
+		collected[t] = 0
 	time_left = START_TIME
 	best_at_start = best
 	best_celebrated = false
+	level_result = 0
 	playing = true
+
+	if mode == MODE_LEVEL:
+		_apply_level_start_bonus()
+
 	_update_hud()
+
+
+# ================================================================== LEVEL FLOW
+func _goal_progress(goal: Dictionary) -> float:
+	var target: float = maxf(1.0, float(int(goal.get("target", 1))))
+	var cur := 0.0
+	match String(goal.get("type", "")):
+		"score":
+			cur = float(score)
+		"collect":
+			cur = float(int(collected.get(int(goal.get("candy", 0)), 0)))
+		"ice":
+			cur = float(ice_total - ice.size())
+		"stones":
+			cur = float(stones_total - stones.size())
+	return clampf(cur / target, 0.0, 1.0)
+
+
+func _goal_line(goal: Dictionary) -> String:
+	var target: int = int(goal.get("target", 0))
+	match String(goal.get("type", "")):
+		"score":
+			return "Очки: %d / %d" % [score, target]
+		"collect":
+			var c: int = int(goal.get("candy", 0))
+			return "%s: %d / %d" % [LevelData.CANDY_LABELS[c], int(collected.get(c, 0)), target]
+		"ice":
+			return "Лёд: %d / %d" % [ice_total - ice.size(), ice_total]
+		"stones":
+			return "Камни: %d / %d" % [stones_total - stones.size(), stones_total]
+	return ""
+
+
+func _goals_met() -> bool:
+	if goals.is_empty():
+		return false
+	for g in goals:
+		if _goal_progress(g) < 1.0:
+			return false
+	return true
+
+
+func _primary_goal() -> Dictionary:
+	for g in goals:
+		if _goal_progress(g) < 1.0:
+			return g
+	if not goals.is_empty():
+		return goals[goals.size() - 1]
+	return {}
+
+
+func _avg_goal_progress() -> float:
+	if goals.is_empty():
+		return 0.0
+	var s := 0.0
+	for g in goals:
+		s += _goal_progress(g)
+	return s / float(goals.size())
+
+
+func _check_level_end(g: int) -> void:
+	if not playing or mode != MODE_LEVEL:
+		return
+	if _goals_met():
+		_win_level()
+	elif moves_left <= 0:
+		_fail_level()
+
+
+func _win_level() -> void:
+	if level_result != 0:
+		return
+	level_result = 1
+	playing = false
+	gen += 1
+	stars_earned = LevelData.stars_for(moves_left, moves_total)
+	if stars_earned > int(level_stars.get(current_level, 0)):
+		level_stars[current_level] = stars_earned
+	if current_level + 1 < LevelData.count():
+		unlocked = maxi(unlocked, current_level + 2)
+	unlocked = clampi(unlocked, 1, LevelData.count())
+	_save_progress()
+	_play("big", 1.15)
+	_haptic(60)
+	_show_level_result(true)
+	_update_hud()
+
+
+func _fail_level() -> void:
+	if level_result != 0:
+		return
+	level_result = 2
+	playing = false
+	gen += 1
+	_play("over")
+	_show_level_result(false)
+	_update_hud()
+
+
+func _start_level(idx: int) -> void:
+	var lv := LevelData.get_level(idx)
+	if lv.is_empty():
+		return
+	current_level = idx
+	mode = MODE_LEVEL
+	moves_total = int(lv.get("moves", 18))
+	moves_left = moves_total
+	goals = (lv.get("goals", []) as Array).duplicate(true)
+	collected.clear()
+	level_result = 0
+	stars_earned = 0
+
+	menu_layer.visible = false
+	if level_select_layer != null:
+		level_select_layer.visible = false
+	if level_result_layer != null:
+		level_result_layer.visible = false
+	over_layer.visible = false
+	lbl_hint.visible = true
+	lbl_hint.text = "Цель: " + LevelData.goal_text(goals[0] if not goals.is_empty() else {})
+	btn_restart.visible = true
+	btn_menu.visible = true
+	_play("click")
+	_new_game()
+
+
+func _on_restart() -> void:
+	if busy:
+		return
+	_play("click")
+	over_layer.visible = false
+	if level_result_layer != null:
+		level_result_layer.visible = false
+	_new_game()
+
+
+func _on_menu() -> void:
+	_play("click")
+	gen += 1
+	playing = false
+	busy = false
+	over_layer.visible = false
+	if level_result_layer != null:
+		level_result_layer.visible = false
+	btn_restart.visible = false
+	btn_menu.visible = false
+	lbl_hint.visible = false
+	selected = Vector2i(-999, -999)
+	if is_instance_valid(sel_marker):
+		sel_marker.visible = false
+	menu_layer.visible = true
 
 
 func _game_over() -> void:
@@ -862,7 +1670,7 @@ func _game_over() -> void:
 	_play("over")
 	if score > best:
 		best = score
-		_save_best()
+		_save_progress()
 	lbl_over_score.text = str(score)
 	lbl_over_best.text = "Рекорд: %d" % best
 	lbl_over_combo.text = "Совпадений: %d" % matches_done if matches_done > 0 else ""
@@ -876,6 +1684,15 @@ func _on_restart_btn() -> void:
 
 # ================================================================== PROCESS
 func _process(delta: float) -> void:
+	# gentle pulse on stone blocks (cheap: at most a handful of nodes)
+	if not stone_nodes.is_empty():
+		_stone_phase += delta * 1.5
+		var sa: float = 0.86 + 0.14 * sin(_stone_phase)
+		for sc in stone_nodes.keys():
+			var sn = stone_nodes[sc]
+			if is_instance_valid(sn):
+				sn.modulate.a = sa
+
 	if playing:
 		if mode == MODE_TIMED:
 			time_left -= delta
@@ -913,8 +1730,28 @@ func _update_hud() -> void:
 	if lbl_score == null:
 		return
 	lbl_score.text = str(score)
-	lbl_best.text = "Рекорд: %d" % best
 
+	if mode == MODE_LEVEL:
+		var g := _primary_goal()
+		lbl_best.text = _goal_line(g) if not g.is_empty() else "Цель выполнена!"
+		lbl_mode.visible = true
+		lbl_mode.text = "Ходы: %d" % moves_left
+		bar_bg.visible = true
+		bar_fill.visible = true
+		lbl_time.visible = false
+		var p: float = _avg_goal_progress()
+		bar_fill.size = Vector2(maxf(2.0, bar_width * p), 30)
+		var col := Color("#ffd166")
+		if p >= 1.0:
+			col = Color("#7dffa8")
+		elif p >= 0.6:
+			col = Color("#ffe08a")
+		if col != _bar_col:
+			_bar_col = col
+			bar_fill.add_theme_stylebox_override("panel", _style(col, 15))
+		return
+
+	lbl_best.text = "Рекорд: %d" % best
 	var timed: bool = mode == MODE_TIMED
 	bar_bg.visible = timed
 	bar_fill.visible = timed
@@ -925,14 +1762,14 @@ func _update_hud() -> void:
 
 	var frac: float = clampf(time_left / START_TIME, 0.0, 1.0)
 	bar_fill.size = Vector2(maxf(2.0, bar_width * frac), 30)
-	var col := Color("#ffd166")
+	var col2 := Color("#ffd166")
 	if frac < 0.30:
-		col = Color("#ff6b6b")
+		col2 = Color("#ff6b6b")
 	elif frac < 0.60:
-		col = Color("#ffa94d")
-	if col != _bar_col:
-		_bar_col = col
-		bar_fill.add_theme_stylebox_override("panel", _style(col, 15))
+		col2 = Color("#ffa94d")
+	if col2 != _bar_col:
+		_bar_col = col2
+		bar_fill.add_theme_stylebox_override("panel", _style(col2, 15))
 	lbl_time.text = "%d" % int(ceil(time_left))
 
 
@@ -1020,6 +1857,13 @@ func _set_highlight(c: Vector2i, on: bool) -> void:
 
 # ================================================================== SWAP
 func _try_swap(a: Vector2i, b: Vector2i) -> void:
+	if stones.has(a) or stones.has(b) or ice.has(a) or ice.has(b):
+		_play("fail")
+		_shake(4.0)
+		return
+	if not piece_nodes.has(a) or not piece_nodes.has(b):
+		return
+
 	busy = true
 	var g := gen
 	var ta: int = grid[a]
@@ -1058,23 +1902,71 @@ func _try_swap(a: Vector2i, b: Vector2i) -> void:
 		busy = false
 		return
 
+	if mode == MODE_LEVEL:
+		moves_left = maxi(0, moves_left - 1)
+		_update_hud()
+
 	await _resolve(g)
 	if g != gen:
 		return
 	busy = false
+	if mode == MODE_LEVEL:
+		if playing:
+			_check_level_end(g)
+		return
 	if playing and not _has_move():
 		await _reshuffle(g)
 
 
 # ================================================================== RESOLVE
+## All 3+ runs as separate objects, needed to decide where specials appear.
+func _find_runs() -> Array:
+	var runs: Array = []
+	for c in cells:
+		var t: int = grid.get(c, -1)
+		if t == -1:
+			continue
+		for d in LINE_DIRS:
+			var prev: Vector2i = c + (d as Vector2i) * -1
+			if _in_board(prev) and grid.get(prev, -1) == t:
+				continue
+			var run: Array = []
+			var cur: Vector2i = c
+			while _in_board(cur) and grid.get(cur, -1) == t:
+				run.append(cur)
+				cur = cur + d
+			if run.size() >= 3:
+				runs.append({"dir": d, "cells": run})
+	return runs
+
+
 func _resolve(g: int) -> void:
 	combo = 0
 	while g == gen:
-		var m := _find_matches()
-		if m.is_empty():
+		var runs := _find_runs()
+		if runs.is_empty():
 			break
 		combo += 1
-		await _clear_cells(m, g)
+
+		var to_clear := {}
+		var new_specials := {}
+		for r in runs:
+			var run: Array = r["cells"]
+			for c in run:
+				to_clear[c] = true
+			if run.size() >= 4:
+				var kind := "rainbow" if run.size() >= 5 else "bomb"
+				var mid: Vector2i = run[int(run.size() / 2)]
+				if not new_specials.has(mid) and not ice.has(mid):
+					new_specials[mid] = kind
+		for c in new_specials.keys():
+			to_clear.erase(c)
+
+		var list: Array = to_clear.keys()
+		if list.is_empty():
+			break
+
+		await _clear_cells(list, g, new_specials)
 		if g != gen:
 			return
 		await _apply_gravity(g)
@@ -1107,33 +1999,43 @@ func _find_matches() -> Array:
 	return marked.keys()
 
 
-func _clear_cells(m: Array, g: int) -> void:
+func _clear_cells(cells_in: Array, g: int, new_specials: Dictionary = {}) -> void:
+	var m: Array = _expand_specials(cells_in)
 	var count := m.size()
-	var gained: int = 0
 	var mult: int = maxi(combo, 1)
-	var base: int = 20
-	gained = count * base * mult
+	var gained: int = count * 20 * mult
 	score += gained
 	matches_done += count
-	if score > best:
+	if mode != MODE_LEVEL and score > best:
 		best = score
 
-	# sound rises with the cascade multiplier
 	var pitch: float = clampf(1.0 + 0.09 * float(mult - 1), 0.8, 1.9)
 	if count >= 4:
 		_play("big", clampf(pitch, 0.9, 1.7))
 	else:
 		_play("match", pitch)
 
-	# the higher the cascade, the stronger the feedback
 	if mult >= 3:
 		_haptic(25 + 10 * mini(mult, 4))
 
 	if score > best_at_start and not best_celebrated:
 		_celebrate_best(m)
 
-	if count >= 4:
+	if mode != MODE_LEVEL and count >= 4:
 		time_left = minf(MAX_TIME, time_left + (1.0 if count < 5 else 2.0))
+
+	# count goals, thaw ice and crack neighbouring stones
+	var to_break := {}
+	for c in m:
+		var t: int = grid.get(c, -1)
+		if t == -1:
+			continue
+		collected[t] = int(collected.get(t, 0)) + 1
+		if ice.has(c):
+			ice.erase(c)
+		for nb in neighbours.get(c, []):
+			if stones.has(nb):
+				to_break[nb] = true
 
 	# clear animation, one tween for everything
 	var first_type: int = -1
@@ -1147,6 +2049,8 @@ func _clear_cells(m: Array, g: int) -> void:
 			first_type = t
 		_boom(c, t)
 		_orb_pop(c, t)
+		if _is_special(c):
+			_special_blast(c)
 		var n = piece_nodes.get(c)
 		if is_instance_valid(n):
 			var node: Node2D = n
@@ -1167,7 +2071,6 @@ func _clear_cells(m: Array, g: int) -> void:
 		centroid += _cell_pos(c)
 	centroid /= float(maxi(m.size(), 1))
 
-	# 4+ matches get the colour-matched ring, big cascades get the star burst
 	if count >= 4:
 		_explosion(centroid, first_type, 0.72)
 	if mult >= 3:
@@ -1176,27 +2079,54 @@ func _clear_cells(m: Array, g: int) -> void:
 	elif count >= 5:
 		_shake(3.0)
 
+	# promote the chosen cells into bomb / rainbow pieces
+	for c in new_specials.keys():
+		if grid.get(c, -1) != -1 and piece_nodes.has(c):
+			_make_special(c, String(new_specials[c]))
+			_play("click", 1.3)
+
+	for c in to_break.keys():
+		_break_stone(c)
+
 	await _wait(CLEAR_TIME)
+
+
+func _special_blast(c: Vector2i) -> void:
+	var n = piece_nodes.get(c)
+	if not is_instance_valid(n):
+		return
+	var kind := String(n.get_meta("special", ""))
+	var at := _cell_pos(c)
+	_shake(6.0 if kind == "rainbow" else 4.0)
+	_haptic(40)
+	if kind == "bomb":
+		_explosion(at, 0, 1.15)
+	else:
+		_combo_burst(at, 8, 5)
+		var t: int = grid.get(c, -1)
+		if t >= 0:
+			_orb_pop(c, t)
 
 
 func _apply_gravity(g: int) -> void:
 	var moves: Array = []
 	for col in columns:
-		var occupied: Array = []
+		var write: int = col.size() - 1
 		for i in range(col.size() - 1, -1, -1):
 			var c: Vector2i = col[i]
-			if grid.get(c, -1) != -1:
-				occupied.append(c)
-		for k in range(occupied.size()):
-			var dst: Vector2i = col[col.size() - 1 - k]
-			var src: Vector2i = occupied[k]
-			if src == dst:
+			if stones.has(c):
+				# stone blocks the column: candies above settle just on top of it
+				write = i - 1
 				continue
-			grid[dst] = grid[src]
-			grid[src] = -1
-			piece_nodes[dst] = piece_nodes[src]
-			piece_nodes.erase(src)
-			moves.append([piece_nodes[dst], _cell_pos(dst)])
+			if grid.get(c, -1) != -1:
+				if write >= 0 and i != write:
+					var dst: Vector2i = col[write]
+					grid[dst] = grid[c]
+					grid[c] = -1
+					piece_nodes[dst] = piece_nodes[c]
+					piece_nodes.erase(c)
+					moves.append([piece_nodes[dst], _cell_pos(dst)])
+				write -= 1
 
 	if moves.is_empty():
 		return
@@ -1217,6 +2147,9 @@ func _refill(g: int) -> void:
 	for col in columns:
 		var idx := 0
 		for c in col:
+			if stones.has(c):
+				idx += 1
+				continue
 			if grid.get(c, -1) == -1:
 				var t: int = randi() % CANDY_PATHS.size()
 				var start: Vector2 = _cell_pos(c) + Vector2(0.0, -ROW_STEP * 0.95)
@@ -1284,7 +2217,11 @@ func _reshuffle(g: int) -> void:
 
 func _has_move() -> bool:
 	for c in cells:
+		if ice.has(c):
+			continue
 		for n in neighbours.get(c, []):
+			if ice.has(n):
+				continue
 			var a: int = grid.get(c, -1)
 			var b: int = grid.get(n, -1)
 			if a == -1 or b == -1 or a == b:
@@ -1558,16 +2495,23 @@ func _wait(t: float) -> void:
 	await get_tree().create_timer(t).timeout
 
 
-func _load_best() -> void:
+func _load_progress() -> void:
 	var cf := ConfigFile.new()
 	if cf.load(SAVE_PATH) == OK:
 		best = int(cf.get_value("score", "best", 0))
+		unlocked = int(cf.get_value("campaign", "unlocked", 1))
+		for i in range(LevelData.count()):
+			level_stars[i] = int(cf.get_value("stars", "l%d" % i, 0))
+	unlocked = clampi(unlocked, 1, LevelData.count())
 	_update_hud()
 
 
-func _save_best() -> void:
+func _save_progress() -> void:
 	var cf := ConfigFile.new()
 	cf.set_value("score", "best", best)
+	cf.set_value("campaign", "unlocked", unlocked)
+	for i in range(LevelData.count()):
+		cf.set_value("stars", "l%d" % i, int(level_stars.get(i, 0)))
 	cf.save(SAVE_PATH)
 
 
@@ -1619,6 +2563,12 @@ func _fxcheck() -> void:
 func _invariants_ok(step: int) -> bool:
 	var problems: Array = []
 	for c in cells:
+		if stones.has(c):
+			if piece_nodes.has(c):
+				problems.append("piece on stone %s" % str(c))
+			if grid.get(c, -1) != -1:
+				problems.append("grid on stone %s" % str(c))
+			continue
 		if grid.get(c, -1) == -1:
 			problems.append("empty cell %s" % str(c))
 		if not piece_nodes.has(c) or not is_instance_valid(piece_nodes[c]):
@@ -1626,12 +2576,95 @@ func _invariants_ok(step: int) -> bool:
 	var m := _find_matches()
 	if not m.is_empty():
 		problems.append("leftover match (%d cells)" % m.size())
-	if piece_nodes.size() != cells.size():
-		problems.append("piece_nodes=%d cells=%d" % [piece_nodes.size(), cells.size()])
+	if piece_nodes.size() != cells.size() - stones.size():
+		problems.append("piece_nodes=%d expected=%d" % [piece_nodes.size(), cells.size() - stones.size()])
 	if not problems.is_empty():
-		print("[selftest] FAIL step ", step, ": ", problems.slice(0, 4))
+		print("[test] FAIL step ", step, ": ", problems.slice(0, 4))
 		return false
 	return true
+
+
+## Greedy bot used only by --leveltest: it plays toward the current goal so the
+## balance can be judged the way a real player would approach a level.
+func _score_runs(runs: Array) -> float:
+	var s := 0.0
+	var g := _primary_goal()
+	var gtype := String(g.get("type", ""))
+	var gcandy := int(g.get("candy", -1))
+	for r in runs:
+		var run: Array = r["cells"]
+		s += float(run.size())
+		if run.size() >= 4:
+			s += 6.0
+		for c in run:
+			if gtype == "ice" and ice.has(c):
+				s += 9.0
+			if gtype == "collect" and int(grid.get(c, -1)) == gcandy:
+				s += 3.0
+			if gtype == "stones":
+				for nb in neighbours.get(c, []):
+					if stones.has(nb):
+						s += 7.0
+	return s
+
+
+func _find_best_move() -> Array:
+	var best_score := -1.0
+	var best: Array = []
+	for c in cells:
+		if ice.has(c) or stones.has(c):
+			continue
+		for n in neighbours.get(c, []):
+			if ice.has(n) or stones.has(n):
+				continue
+			var a: int = grid.get(c, -1)
+			var b: int = grid.get(n, -1)
+			if a == -1 or b == -1 or a == b:
+				continue
+			grid[c] = b
+			grid[n] = a
+			var runs := _find_runs()
+			if not runs.is_empty():
+				var sc := _score_runs(runs)
+				if sc > best_score:
+					best_score = sc
+					best = [c, n]
+			grid[c] = a
+			grid[n] = b
+	return best
+
+
+func _leveltest() -> void:
+	Engine.time_scale = 6.0
+	print("[leveltest] start, levels=", LevelData.count())
+	var fails := 0
+	for idx in range(LevelData.count()):
+		_start_level(idx)
+		await _wait(1.0)
+		print("[leveltest] L%d stones=%d ice=%d moves=%d has_move=%s" % [
+			idx + 1, stones.size(), ice.size(), moves_left, str(_has_move())])
+		if not _invariants_ok(idx):
+			fails += 1
+		var guard := 0
+		while playing and guard < 260:
+			guard += 1
+			if busy:
+				await _wait(0.05)
+				continue
+			var mv := _find_best_move()
+			if mv.is_empty():
+				await _reshuffle(gen)
+				continue
+			await _try_swap(mv[0], mv[1])
+			if not _invariants_ok(idx):
+				fails += 1
+				break
+		print("[leveltest] L%d finished result=%d stars=%d moves_left=%d score=%d" % [
+			idx + 1, level_result, stars_earned, moves_left, score])
+		if level_result == 0:
+			print("[leveltest] WARN: L%d did not finish", idx + 1)
+	print("[leveltest] fails=", fails, " -> ", "PASS" if fails == 0 else "FAIL")
+	get_tree().quit()
 
 
 func _selftest() -> void:
@@ -1692,7 +2725,11 @@ func _shot(name: String) -> void:
 
 func _find_any_move() -> Array:
 	for c in cells:
+		if ice.has(c) or stones.has(c):
+			continue
 		for n in neighbours.get(c, []):
+			if ice.has(n) or stones.has(n):
+				continue
 			var a: int = grid.get(c, -1)
 			var b: int = grid.get(n, -1)
 			if a == -1 or b == -1 or a == b:
@@ -1779,6 +2816,28 @@ func _shots() -> void:
 		await _wait_idle()
 	await _wait(0.7)
 	await _shot("07_zen")
+
+	# campaign: level map, a level with stone blocks, and a level result
+	unlocked = LevelData.count()  # for the shots: show every card unlocked
+	_open_level_select()
+	await _wait(0.8)
+	await _shot("08_levels")
+
+	_start_level(4)
+	await _wait(1.5)
+	await _shot("09_level_play")
+	for i in range(6):
+		if not _do_move():
+			break
+		await _wait_idle()
+	await _wait(0.5)
+	await _shot("10_level_play2")
+
+	# force a win screen for the shot, using the score actually earned
+	goals = [{"type": "score", "target": maxi(1, score)}]
+	_check_level_end(gen)
+	await _wait(0.9)
+	await _shot("11_level_win")
 
 	print("[shots] done")
 	get_tree().quit()
