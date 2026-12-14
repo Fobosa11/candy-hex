@@ -78,6 +78,8 @@ var candy_tex: Array = []
 var chapter_tex: Array = []      # per chapter: Array[Texture2D] of 6 pieces
 var piece_tex: Array = []        # the set currently on the board
 var piece_labels: Array = []     # matching human-readable names
+var piece_box := 64.0            # target size of a piece in board units
+var tile_nodes: Array = []       # per cell: [rim sprite, tile sprite]
 var boom_frames := {}                  # colour -> Array[Texture2D]
 var particle_tex: Array = []
 var coin_tex: Array = []
@@ -156,11 +158,23 @@ var cur_bonus := "none"
 var _stone_phase := 0.0
 var bg_art: TextureRect
 var bg_veil: ColorRect
+var bg_video: VideoStreamPlayer
+var _headless := false
 
 const CHAPTER_BACKDROPS := [
 	"res://assets/alchemy/lab.png",
 	"res://assets/alchemy/lab_arcane.png",
 	"res://assets/alchemy/lab_cauldron.png",
+]
+const CHAPTER_VIDEO := [
+	"res://assets/video/lab_water.ogv",
+	"res://assets/video/lab_earth.ogv",
+	"res://assets/video/lab_fire.ogv",
+]
+const CHAPTER_FRAMES := [
+	"res://assets/hexframes/frame_water.png",
+	"res://assets/hexframes/frame_earth.png",
+	"res://assets/hexframes/frame_fire.png",
 ]
 const CHAPTER_VEIL := [
 	Color(0.06, 0.035, 0.12, 0.52),
@@ -170,20 +184,40 @@ const CHAPTER_VEIL := [
 
 
 ## Campaign chapters get a matching laboratory; arcade keeps the candy nebula.
+## Levels prefer the looping video, falling back to the still artwork.
 func _apply_backdrop_for_mode() -> void:
 	if bg_art == null:
 		return
 	var path := "res://assets/bg/background.png"
 	var veil := Color(0.06, 0.035, 0.12, 0.46)
+	var video := ""
 	if mode == MODE_LEVEL:
 		var ch: int = LevelData.chapter_of(current_level)
 		if ch >= 0 and ch < CHAPTER_BACKDROPS.size():
 			path = CHAPTER_BACKDROPS[ch]
 			veil = CHAPTER_VEIL[ch]
+		if ch >= 0 and ch < CHAPTER_VIDEO.size():
+			video = CHAPTER_VIDEO[ch]
 	if ResourceLoader.exists(path):
 		bg_art.texture = load(path)
 	if bg_veil != null:
 		bg_veil.color = veil
+	_apply_video(video)
+
+
+func _apply_video(path: String) -> void:
+	if bg_video == null:
+		return
+	var usable: bool = path != "" and ResourceLoader.exists(path) and not _headless
+	if not usable:
+		bg_video.visible = false
+		bg_video.stop()
+		return
+	var st: VideoStream = load(path)
+	if bg_video.stream != st:
+		bg_video.stream = st
+	bg_video.visible = true
+	bg_video.play()
 var level_select_layer: CanvasLayer
 var level_result_layer: CanvasLayer
 var level_cards: Array = []
@@ -199,6 +233,7 @@ var btn_res_menu: Button
 # ================================================================== READY
 func _ready() -> void:
 	randomize()
+	_headless = DisplayServer.get_name() == "headless"
 	_load_assets()
 	_build_audio()
 	_build_geometry()
@@ -274,14 +309,18 @@ func _load_assets() -> void:
 	piece_tex = candy_tex
 	piece_labels = LevelData.CANDY_LABELS
 
-	# board piece sets, one per campaign chapter
+	# board piece sets, one per campaign chapter (hexagonal artwork)
 	for ch in LevelData.CHAPTERS:
 		var set_tex: Array = []
 		for icon_name in ch.get("icons", []):
-			var p := "res://assets/pieces/%s.png" % String(icon_name)
+			var p := "res://assets/pieces_hex/%s.png" % String(icon_name)
 			if ResourceLoader.exists(p):
 				set_tex.append(load(p))
 		chapter_tex.append(set_tex)
+
+	var stone_path := "res://assets/pieces_hex/hex_stone.png"
+	if ResourceLoader.exists(stone_path):
+		alchemy["hex_stone"] = load(stone_path)
 
 	# additive VFX strips (6 frames each, drawn on black -> perfect for ADD blend)
 	for name in ["splash", "leaves", "sparks", "confetti", "smoke", "snow", "hearts", "feathers"]:
@@ -401,10 +440,10 @@ func _prepare_level_blockers(idx: int) -> void:
 
 func _spawn_stone(c: Vector2i) -> void:
 	var s := Sprite2D.new()
-	var tex: Texture2D = alchemy.get("blk_stone_inner")
+	var tex: Texture2D = alchemy.get("hex_stone", alchemy.get("blk_stone_inner"))
 	s.texture = tex
 	if tex != null:
-		var k: float = 86.0 / maxf(float(tex.get_width()), float(tex.get_height()))
+		var k: float = 106.0 / maxf(float(tex.get_width()), float(tex.get_height()))
 		s.scale = Vector2(k, k)
 	s.position = _cell_pos(c)
 	s.z_index = 2
@@ -582,6 +621,16 @@ func _build_background() -> void:
 		var breathe := create_tween().set_loops()
 		breathe.tween_property(art, "scale", Vector2(1.035, 1.035), 5.0).set_trans(Tween.TRANS_SINE)
 		breathe.tween_property(art, "scale", Vector2.ONE, 5.0).set_trans(Tween.TRANS_SINE)
+
+		# optional looping chapter video sits above the still artwork
+		bg_video = VideoStreamPlayer.new()
+		bg_video.size = Vector2(720, 1280)
+		bg_video.expand = true
+		bg_video.loop = true
+		bg_video.volume_db = -80.0
+		bg_video.visible = false
+		bg_video.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		cl.add_child(bg_video)
 
 		# calm the artwork so the board and the HUD stay readable
 		var veil := ColorRect.new()
@@ -852,6 +901,42 @@ func _build_plate() -> void:
 	board_root.add_child(plate)
 
 
+## Campaign cells use the hexagonal element frame of the chapter; arcade keeps
+## the stone tiles from Kenney.
+func _apply_chapter_tiles() -> void:
+	if tile_nodes.is_empty():
+		return
+	var ch := -1
+	if mode == MODE_LEVEL:
+		ch = LevelData.chapter_of(current_level)
+
+	var tex: Texture2D
+	var tint := CELL_TINT
+	var rim_tint := RIM_TINT
+	if ch >= 0 and ch < CHAPTER_FRAMES.size() and ResourceLoader.exists(CHAPTER_FRAMES[ch]):
+		tex = load(CHAPTER_FRAMES[ch])
+		tint = Color(1, 1, 1, 1)
+		rim_tint = Color(0.05, 0.03, 0.09)
+	else:
+		tex = load(BOARD_TILE)
+
+	var ts: float = HEX_W / float(tex.get_width())
+	for pair in tile_nodes:
+		var rim = pair[0]
+		var tile = pair[1]
+		if is_instance_valid(rim):
+			rim.texture = tex
+			rim.modulate = rim_tint
+			rim.scale = Vector2(ts * 1.09, ts * 1.09)
+		if is_instance_valid(tile):
+			tile.texture = tex
+			tile.modulate = tint
+			tile.scale = Vector2(ts, ts)
+	if is_instance_valid(sel_marker):
+		sel_marker.texture = tex
+		sel_marker.scale = Vector2(ts * 1.10, ts * 1.10)
+
+
 func _build_board() -> void:
 	board_root = Node2D.new()
 	board_root.position = BOARD_CENTER
@@ -879,6 +964,7 @@ func _build_board() -> void:
 		s.modulate = CELL_TINT
 		s.z_index = -1
 		board_root.add_child(s)
+		tile_nodes.append([rim, s])
 
 	piece_root = Node2D.new()
 	piece_root.z_index = 2
@@ -1186,6 +1272,14 @@ func _build_level_select() -> void:
 	sub.size = Vector2(720, 30)
 	root.add_child(sub)
 
+	var star_total := 0
+	for i in range(LevelData.count()):
+		star_total += int(level_stars.get(i, 0))
+	var stars_lbl := _label("★ %d / %d" % [star_total, LevelData.count() * 3], 20, Color("#ffd166"))
+	stars_lbl.position = Vector2(0, 124)
+	stars_lbl.size = Vector2(720, 26)
+	root.add_child(stars_lbl)
+
 	var cards_root := Control.new()
 	cards_root.name = "Cards"
 	cards_root.size = Vector2(720, 1000)
@@ -1211,7 +1305,7 @@ func _refresh_level_cards() -> void:
 	var x0 := (720.0 - (cols * cw + gap)) / 2.0
 	var y0 := 0.0
 	var cards_root_use := level_cards_root
-	cards_root_use.position = Vector2(0, 150)
+	cards_root_use.position = Vector2(0, 162)
 	for i in range(LevelData.count()):
 		var r := int(i / cols)
 		var c := i % cols
@@ -1440,11 +1534,12 @@ func _show_level_result(win: bool) -> void:
 		(res_stars[i] as TextureRect).modulate = Color("#ffd166") if lit else Color(0.28, 0.25, 0.38)
 
 	var info := ""
+	var chap := LevelData.chapter_name(current_level)
 	if win:
-		info = "%s\nОсталось ходов: %d из %d" % [String(lv.get("name", "")), moves_left, moves_total]
+		info = "%s · глава «%s»\nОсталось ходов: %d из %d" % [String(lv.get("name", "")), chap, moves_left, moves_total]
 	else:
 		var g := _primary_goal()
-		info = "%s\n%s" % [String(lv.get("name", "")), _goal_line(g)]
+		info = "%s · глава «%s»\n%s" % [String(lv.get("name", "")), chap, _goal_line(g)]
 	lbl_res_info.text = info
 
 	btn_res_next.visible = win and current_level + 1 < LevelData.count()
@@ -1518,6 +1613,7 @@ func _new_game() -> void:
 		var ch: int = LevelData.chapter_of(current_level)
 		piece_tex = chapter_tex[ch] if ch < chapter_tex.size() and not chapter_tex[ch].is_empty() else candy_tex
 		piece_labels = LevelData.labels_for(current_level)
+		piece_box = 106.0
 	else:
 		stones.clear()
 		ice.clear()
@@ -1525,6 +1621,8 @@ func _new_game() -> void:
 		stones_total = 0
 		piece_tex = candy_tex
 		piece_labels = LevelData.CANDY_LABELS
+		piece_box = 64.0
+	_apply_chapter_tiles()
 
 	for c in cells:
 		if stones.has(c):
@@ -1748,6 +1846,12 @@ func _on_restart_btn() -> void:
 
 # ================================================================== PROCESS
 func _process(delta: float) -> void:
+	# freeze the chapter video while menus or overlays are up (saves battery)
+	if bg_video != null and bg_video.visible:
+		var want_pause: bool = not playing
+		if bg_video.paused != want_pause:
+			bg_video.paused = want_pause
+
 	# gentle pulse on stone blocks (cheap: at most a handful of nodes)
 	if not stone_nodes.is_empty():
 		_stone_phase += delta * 1.5
@@ -2320,7 +2424,7 @@ func _spawn_piece(c: Vector2i, type: int, at: Vector2) -> Sprite2D:
 	var tex: Texture2D = piece_tex[type]
 	s.texture = tex
 	var m: float = maxf(float(tex.get_width()), float(tex.get_height()))
-	var k: float = CANDY_BOX / m
+	var k: float = piece_box / m
 	s.scale = Vector2(k, k)
 	s.set_meta("base_scale", Vector2(k, k))
 	s.position = at

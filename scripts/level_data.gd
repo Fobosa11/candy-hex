@@ -23,26 +23,26 @@ const CHAPTERS := [
 	{
 		"name": "Вода",
 		"icons": [
-			"water_0_drop", "water_1_wave", "water_2_swirl",
-			"water_3_cloud", "water_4_potion", "water_5_lotus",
+			"hex_water_0_drop", "hex_water_1_wave", "hex_water_2_rain",
+			"hex_water_3_tornado", "hex_water_4_potion", "hex_water_5_ice",
 		],
-		"labels": ["Капля", "Волна", "Вихрь", "Туча", "Зелье", "Лотос"],
+		"labels": ["Капля", "Волна", "Дождь", "Смерч", "Зелье", "Лёд"],
 	},
 	{
 		"name": "Земля",
 		"icons": [
-			"earth_0_sprout", "earth_1_tree", "earth_2_mushroom",
-			"earth_3_wheat", "earth_4_apple", "earth_5_berries",
+			"hex_earth_0_sprout", "hex_earth_1_leaf", "hex_earth_2_tree",
+			"hex_earth_3_mushroom", "hex_earth_4_wheat", "hex_earth_5_apple",
 		],
-		"labels": ["Росток", "Дерево", "Гриб", "Колос", "Яблоко", "Ягоды"],
+		"labels": ["Росток", "Лист", "Дерево", "Гриб", "Колос", "Яблоко"],
 	},
 	{
 		"name": "Огонь",
 		"icons": [
-			"fire_0_flame", "fire_1_volcano", "fire_2_meteor",
-			"fire_3_sun", "fire_4_dynamite", "fire_5_phoenix",
+			"hex_fire_0_flame", "hex_fire_1_volcano", "hex_fire_2_meteor",
+			"hex_fire_3_sun", "hex_fire_4_potion", "hex_fire_5_comet",
 		],
-		"labels": ["Пламя", "Вулкан", "Метеор", "Солнце", "Динамит", "Феникс"],
+		"labels": ["Пламя", "Вулкан", "Метеор", "Солнце", "Зелье", "Комета"],
 	},
 ]
 
